@@ -17,19 +17,36 @@ class CallRepository
         return $this->filteredQuery($filters)->paginate($filters['per_page'] ?? 20);
     }
 
-    public function paginateForEmployee(User $employee, array $filters): LengthAwarePaginator
+    public function ownedBy(User $user): \Closure
     {
-        return $this->employeeQuery($employee, $filters)->paginate($filters['per_page'] ?? 20);
+        $tail = substr(preg_replace('/\D/', '', (string) $user->phone), -10);
+
+        return function (Builder $query) use ($user, $tail) {
+            $query->where(function ($q) use ($user, $tail) {
+                $q->where('agent_id', $user->id);
+                if ($tail !== '') {
+                    $q->orWhere('agent_number', 'like', "%{$tail}");
+                }
+            });
+        };
     }
 
-    public function paginateFailedForEmployee(User $employee): LengthAwarePaginator
+    public function paginateForEmployee(User $user, array $filters): LengthAwarePaginator
     {
-        return $this->paginateForEmployee($employee, ['status' => 'failed']);
+        return $this->paginate($filters, $this->ownedBy($user));
     }
 
-    public function findForEmployee(User $employee, Call $call): ?Call
+    public function paginateFailedForEmployee(User $user): LengthAwarePaginator
     {
-        return $this->employeeQuery($employee, [])->whereKey($call->id)->first();
+        return $this->paginate(['status' => 'failed'], $this->ownedBy($user));
+    }
+
+    public function findForEmployee(User $user, Call $call): ?Call
+    {
+        return Call::query()
+            ->whereKey($call->getKey())
+            ->tap($this->ownedBy($user))
+            ->first();
     }
 
     private function employeeQuery(User $employee, array $filters): Builder
@@ -65,9 +82,24 @@ class CallRepository
             $query->where('direction', $filters['direction']);
         }
 
+        if (! empty($filters['disposition'])) {
+            if ($filters['disposition'] === 'pending') {
+                $query->where('status', 'completed')->whereNull('disposition');
+            } else {
+                $query->where('disposition', $filters['disposition']);
+            }
+        }
+
+        if (! empty($filters['date'])) {
+            // the date is an IST calendar day; timestamps are stored in UTC
+            $start = \Carbon\Carbon::parse($filters['date'], 'Asia/Kolkata')->startOfDay()->utc();
+            $end   = $start->copy()->addDay();
+            $query->whereRaw('COALESCE(started_at, created_at) >= ? AND COALESCE(started_at, created_at) < ?', [$start, $end]);
+        }
+
         if (! empty($filters['search'])) {
             $search = $filters['search'];
-            $query->where(fn ($builder) => $builder
+            $query->where(fn($builder) => $builder
                 ->where('customer_number', 'like', "%{$search}%")
                 ->orWhere('customer_name', 'like', "%{$search}%")
                 ->orWhere('agent_number', 'like', "%{$search}%")
@@ -150,8 +182,8 @@ class CallRepository
             if ($customCallId !== null) {
                 $builder->when(
                     $callSid !== null,
-                    fn ($nested) => $nested->orWhere('id', $customCallId),
-                    fn ($nested) => $nested->where('id', $customCallId)
+                    fn($nested) => $nested->orWhere('id', $customCallId),
+                    fn($nested) => $nested->where('id', $customCallId)
                 );
             }
         })->first();
@@ -205,7 +237,7 @@ class CallRepository
             'started_at' => $this->firstValue($payload, ['StartTime', 'StartTimeUTC', 'DateCreated']) ?: null,
             'ended_at' => $this->firstValue($payload, ['EndTime', 'EndTimeUTC']) ?: null,
             'raw_payload' => $payload,
-        ], fn ($value) => $value !== null));
+        ], fn($value) => $value !== null));
 
         $call->save();
 

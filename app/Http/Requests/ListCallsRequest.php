@@ -18,8 +18,10 @@ class ListCallsRequest extends FormRequest
             'query_status' => ['sometimes', 'nullable', 'in:pending,completed'],
             'direction' => ['sometimes', 'nullable', 'in:inbound,outbound'],
             'search'    => ['sometimes', 'nullable', 'string', 'max:255'],
-            'page'      => ['sometimes', 'integer', 'min:1'],
-            'per_page'  => ['sometimes', 'integer', 'min:5', 'max:100'],
+            'disposition' => ['sometimes', 'nullable', 'in:pending,resolved,follow-up,escalated'],
+            'date'        => ['sometimes', 'nullable', 'date_format:Y-m-d'],
+            'page'        => ['sometimes', 'integer', 'min:1'],
+            'per_page'    => ['sometimes', 'integer', 'min:5', 'max:100'],
         ];
     }
 }

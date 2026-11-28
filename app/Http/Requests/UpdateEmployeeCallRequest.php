@@ -16,6 +16,7 @@ class UpdateEmployeeCallRequest extends FormRequest
         return [
             'notes' => ['sometimes', 'nullable', 'string', 'max:5000'],
             'disposition' => ['sometimes', 'nullable', 'in:resolved,follow-up,escalated'],
+            'disposition_reason' => ['required', 'string', 'min:3', 'max:1000'],
             'query_status' => ['sometimes', 'in:completed'],
         ];
     }

@@ -102,27 +102,52 @@ class CallController extends Controller
         return $call;
     }
 
+    /** PATCH /api/employee/calls/{call} */
     public function employeeUpdate(UpdateEmployeeCallRequest $request, Call $call)
     {
-        $this->authorizeOwnCall($request->user(), $call);
+        abort_unless($this->calls->findForEmployee($request->user(), $call), 404);
+        abort_unless($call->status === 'completed', 422, 'You can update the outcome only after the call is completed.');
 
-        abort_unless(
-            $call->status === 'completed',
-            422,
-            'You can update the outcome only after the call is completed.'
-        );
-
-        return $this->calls->update($call, $request->validated());
+        return $this->calls->update($call, $request->validated() + ['dispositioned_at' => now()]);
     }
 
-    private function authorizeOwnCall($user, Call $call): void
+    /** GET /api/employee/calls/stats */
+    public function employeeStats(Request $request)
     {
-        abort_unless(
-            $call->agent_id === $user->id,
-            403,
-            'You are not authorized to update this call.'
-        );
+        $scope = $this->calls->ownedBy($request->user());
+        $base  = fn() => Call::query()->tap($scope);
+
+        $pending = fn() => $base()->where('status', 'completed')->whereNull('disposition');
+
+        $byDate = $pending()->get(['id', 'started_at', 'created_at'])
+            ->groupBy(fn($c) => \Carbon\Carbon::parse($c->started_at ?? $c->created_at)
+                ->setTimezone('Asia/Kolkata')->toDateString())
+            ->map->count()
+            ->sortKeysDesc()
+            ->take(60)
+            ->map(fn($count, $date) => ['date' => $date, 'count' => $count])
+            ->values();
+
+        return response()->json([
+            'total'           => $base()->count(),
+            'completed'       => $base()->where('status', 'completed')->count(),
+            'resolved'        => $base()->where('disposition', 'resolved')->count(),
+            'follow_up'       => $base()->where('disposition', 'follow-up')->count(),
+            'escalated'       => $base()->where('disposition', 'escalated')->count(),
+            'pending'         => $pending()->count(),
+            'failed'          => $base()->whereIn('status', CallRepository::UNSUCCESSFUL)->count(),
+            'pending_by_date' => $byDate,
+        ]);
     }
+
+    // private function authorizeOwnCall($user, Call $call): void
+    // {
+    //     abort_unless(
+    //         $call->agent_id === $user->id,
+    //         403,
+    //         'You are not authorized to update this call.'
+    //     );
+    // }
 
     /** GET /api/calls/{call}/recording */
     public function recording(Call $call)
