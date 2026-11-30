@@ -40,6 +40,7 @@ Route::middleware('employee.token')->group(function () {
 
     Route::get('/employee/calls', [CallController::class, 'employeeIndex']);
     Route::get('/employee/calls/failed', [CallController::class, 'employeeFailed']);
+    Route::get('/employee/calls/stats', [CallController::class, 'employeeStats']);
     Route::get('/employee/calls/{call}', [CallController::class, 'employeeShow']);
     Route::get('/employee/calls/{call}/recording', [CallController::class, 'employeeRecording']);
     Route::patch('/employee/calls/{call}', [CallController::class, 'employeeUpdate']);

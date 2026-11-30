@@ -10,7 +10,9 @@ use App\Http\Requests\UpdateEmployeeCallRequest;
 use App\Models\Call;
 use App\Repositories\CallRepository;
 use App\Services\ExotelService;
+use Carbon\Carbon;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -29,68 +31,116 @@ class CallController extends Controller
     public function index(ListCallsRequest $request)
     {
         $exotel = $this->refreshExotelCalls();
+
         if ($exotel instanceof JsonResponse) {
             return $exotel;
         }
 
-        return $this->paginatedResponse($this->calls->paginate($request->validated()), $exotel);
+        return $this->paginatedResponse(
+            $this->calls->paginate($request->validated()),
+            $exotel
+        );
     }
 
     /** GET /api/calls/failed */
     public function failed()
     {
         $exotel = $this->refreshExotelCalls();
+
         if ($exotel instanceof JsonResponse) {
             return $exotel;
         }
 
-        return $this->paginatedResponse($this->calls->paginateFailed(), $exotel);
+        return $this->paginatedResponse(
+            $this->calls->paginateFailed(),
+            $exotel
+        );
     }
 
+    /** GET /api/employee/calls */
     public function employeeIndex(ListCallsRequest $request)
     {
         return response()->json(
-            $this->calls->paginateForEmployee($request->user(), $request->validated())->toArray()
+            $this->calls->paginateForEmployee(
+                $request->user(),
+                $request->validated()
+            )->toArray()
         );
     }
 
+    /** GET /api/employee/calls/failed */
     public function employeeFailed(Request $request)
     {
         return response()->json(
-            $this->calls->paginateFailedForEmployee($request->user())->toArray()
+            $this->calls->paginateFailedForEmployee(
+                $request->user()
+            )->toArray()
         );
     }
 
+    /** GET /api/employee/calls/{call} */
     public function employeeShow(Request $request, Call $call)
     {
-        return $this->calls->findForEmployee($request->user(), $call) ?? abort(404);
+        return $this->calls->findForEmployee(
+            $request->user(),
+            $call
+        ) ?? abort(404);
     }
 
+    /** GET /api/employee/calls/{call}/recording */
     public function employeeRecording(Request $request, Call $call)
     {
-        abort_unless($this->calls->findForEmployee($request->user(), $call), 404);
+        $call = $this->calls->findForEmployee(
+            $request->user(),
+            $call
+        );
+
+        abort_unless($call, 404);
 
         return $this->recording($call);
     }
 
-    /** POST /api/calls : start click-to-call */
+    /** POST /api/calls */
     public function store(StoreCallRequest $request)
     {
         $data = $request->validated();
-        $call = $this->calls->createOutgoing($request->user()->id, $data);
+
+        $call = $this->calls->createOutgoing(
+            $request->user()->id,
+            $data
+        );
 
         try {
-            $res = $this->exotel->connectCall($data['agent_number'], $data['customer_number'], (string) $call->id);
-            $call = $this->calls->update($call, [
-                'call_sid' => $res['Sid'] ?? null,
-                'status' => strtolower($res['Status'] ?? 'queued'),
-                'started_at' => now(),
+            $res = $this->exotel->connectCall(
+                $data['agent_number'],
+                $data['customer_number'],
+                (string) $call->id
+            );
+
+            $call = $this->calls->updateFromExotel($call, [
+                'Sid' => $res['Sid'] ?? null,
+                'Status' => $res['Status'] ?? 'queued',
+                'Direction' => 'outbound',
+                'From' => $data['agent_number'],
+                'To' => $data['customer_number'],
+                'StartTime' => now()->toIso8601String(),
+                'EventType' => 'call_initiated',
             ]);
         } catch (Throwable $e) {
-            Log::error('Exotel connect failed', ['err' => $e->getMessage()]);
-            $this->calls->update($call, ['status' => 'failed']);
+            Log::error('Exotel connect failed', [
+                'call_id' => $call->id,
+                'error' => $e->getMessage(),
+            ]);
 
-            return response()->json(['message' => 'Could not place the call. Check Exotel credentials and numbers.'], 502);
+            $this->calls->updateFromExotel($call, [
+                'Status' => 'failed',
+                'Direction' => 'outbound',
+                'EventType' => 'call_failed',
+            ]);
+
+            return response()->json([
+                'message' => 'Could not place the call. Check Exotel credentials and numbers.',
+            ], 502);
         }
 
         return response()->json($call, 201);
@@ -99,75 +149,151 @@ class CallController extends Controller
     /** GET /api/calls/{call} */
     public function show(Call $call)
     {
-        return $call;
+        return $call->load([
+            'agent',
+            'latestLog',
+            'logs' => fn($query) => $query->orderBy('id'),
+        ]);
     }
 
     /** PATCH /api/employee/calls/{call} */
-    public function employeeUpdate(UpdateEmployeeCallRequest $request, Call $call)
-    {
-        abort_unless($this->calls->findForEmployee($request->user(), $call), 404);
-        abort_unless($call->status === 'completed', 422, 'You can update the outcome only after the call is completed.');
+    public function employeeUpdate(
+        UpdateEmployeeCallRequest $request,
+        Call $call
+    ) {
+        $call = $this->calls->findForEmployee(
+            $request->user(),
+            $call
+        );
 
-        return $this->calls->update($call, $request->validated() + ['dispositioned_at' => now()]);
+        abort_unless($call, 404);
+
+        abort_unless(
+            $call->latestLog?->status === 'completed',
+            422,
+            'You can update the outcome only after the call is completed.'
+        );
+
+        return $this->calls->updateDisposition(
+            $call,
+            $request->validated()
+        );
     }
 
     /** GET /api/employee/calls/stats */
     public function employeeStats(Request $request)
     {
-        $scope = $this->calls->ownedBy($request->user());
-        $base  = fn() => Call::query()->tap($scope);
+        $user = $request->user();
 
-        $pending = fn() => $base()->where('status', 'completed')->whereNull('disposition');
+        $base = fn() => Call::query()
+            ->where('agent_id', $user->id);
 
-        $byDate = $pending()->get(['id', 'started_at', 'created_at'])
-            ->groupBy(fn($c) => \Carbon\Carbon::parse($c->started_at ?? $c->created_at)
-                ->setTimezone('Asia/Kolkata')->toDateString())
+        $pending = fn() => $base()->whereHas(
+            'latestLog',
+            function (Builder $query) {
+                $query->where('status', 'completed')
+                    ->whereNull('disposition');
+            }
+        );
+
+        $pendingCalls = $pending()
+            ->with('latestLog')
+            ->get();
+
+        $byDate = $pendingCalls
+            ->groupBy(function (Call $call) {
+                $date = $call->latestLog?->started_at
+                    ?? $call->created_at;
+
+                return Carbon::parse($date)
+                    ->setTimezone('Asia/Kolkata')
+                    ->toDateString();
+            })
             ->map->count()
             ->sortKeysDesc()
             ->take(60)
-            ->map(fn($count, $date) => ['date' => $date, 'count' => $count])
+            ->map(fn($count, $date) => [
+                'date' => $date,
+                'count' => $count,
+            ])
             ->values();
 
         return response()->json([
-            'total'           => $base()->count(),
-            'completed'       => $base()->where('status', 'completed')->count(),
-            'resolved'        => $base()->where('disposition', 'resolved')->count(),
-            'follow_up'       => $base()->where('disposition', 'follow-up')->count(),
-            'escalated'       => $base()->where('disposition', 'escalated')->count(),
-            'pending'         => $pending()->count(),
-            'failed'          => $base()->whereIn('status', CallRepository::UNSUCCESSFUL)->count(),
+            'total' => $base()->count(),
+
+            'completed' => $base()
+                ->whereHas('latestLog', function (Builder $query) {
+                    $query->where('status', 'completed');
+                })
+                ->count(),
+
+            'resolved' => $base()
+                ->whereHas('latestLog', function (Builder $query) {
+                    $query->where('disposition', 'resolved');
+                })
+                ->count(),
+
+            'follow_up' => $base()
+                ->whereHas('latestLog', function (Builder $query) {
+                    $query->where('disposition', 'follow-up');
+                })
+                ->count(),
+
+            'escalated' => $base()
+                ->whereHas('latestLog', function (Builder $query) {
+                    $query->where('disposition', 'escalated');
+                })
+                ->count(),
+
+            'pending' => $pending()->count(),
+
+            'failed' => $base()
+                ->whereHas('latestLog', function (Builder $query) {
+                    $query->whereIn(
+                        'status',
+                        \App\Repositories\CallRepository::UNSUCCESSFUL
+                    );
+                })
+                ->count(),
+
             'pending_by_date' => $byDate,
         ]);
     }
 
-    // private function authorizeOwnCall($user, Call $call): void
-    // {
-    //     abort_unless(
-    //         $call->agent_id === $user->id,
-    //         403,
-    //         'You are not authorized to update this call.'
-    //     );
-    // }
-
     /** GET /api/calls/{call}/recording */
     public function recording(Call $call)
     {
-        abort_unless($call->recording_url, 404, 'No recording is available for this call.');
+        $recordingUrl = $call->latestLog?->recording_url;
 
-        $parts = parse_url($call->recording_url);
         abort_unless(
-            ($parts['scheme'] ?? '') === 'https' && str_ends_with($parts['host'] ?? '', '.exotel.com'),
+            $recordingUrl,
+            404,
+            'No recording is available for this call.'
+        );
+
+        $parts = parse_url($recordingUrl);
+
+        abort_unless(
+            ($parts['scheme'] ?? '') === 'https' &&
+                str_ends_with($parts['host'] ?? '', '.exotel.com'),
             422,
             'Unsupported recording host.'
         );
 
-        $upstream = Http::withBasicAuth(config('exotel.api_key'), config('exotel.api_token'))
+        $upstream = Http::withBasicAuth(
+            config('exotel.api_key'),
+            config('exotel.api_token')
+        )
             ->timeout(30)
             ->withOptions(['stream' => true])
-            ->get($call->recording_url);
+            ->get($recordingUrl);
 
         if ($upstream->failed()) {
-            Log::warning('Recording fetch failed', ['call' => $call->id, 'status' => $upstream->status()]);
+            Log::warning('Recording fetch failed', [
+                'call' => $call->id,
+                'status' => $upstream->status(),
+            ]);
+
             abort(502, 'Could not fetch the recording from Exotel.');
         }
 
@@ -185,64 +311,99 @@ class CallController extends Controller
         ]));
     }
 
-    /** PATCH /api/calls/{call} : agent notes + outcome after the call */
+    /** PATCH /api/calls/{call} */
     public function update(UpdateCallRequest $request, Call $call)
     {
-        return $this->calls->update($call, $request->validated());
-    }
-
-    /** POST /api/calls/{call}/sync : pull latest state from Exotel if a webhook was missed */
-    public function sync(Call $call)
-    {
-        abort_unless($call->call_sid, 422, 'Call has no Exotel SID yet.');
-
-        return $this->calls->updateFromExotel(
+        return $this->calls->update(
             $call,
-            $this->exotel->getCallDetails($call->call_sid)
+            $request->validated()
         );
     }
 
-    /** POST|GET /api/webhooks/exotel/status : public, verified by secret */
-    public function statusWebhook(ExotelStatusWebhookRequest $request)
+    /** POST /api/calls/{call}/sync */
+    public function sync(Call $call)
     {
-        $p = $request->all();
-        $call = $this->calls->findFromWebhook($p) ?? $this->calls->createFromWebhook($p);
-        $this->calls->updateFromExotel($call, $p);
+        $callSid = $call->latestLog?->call_sid;
 
-        return response()->json(['ok' => true]);
+        abort_unless(
+            $callSid,
+            422,
+            'Call has no Exotel SID yet.'
+        );
+
+        return $this->calls->updateFromExotel(
+            $call,
+            $this->exotel->getCallDetails($callSid)
+        );
     }
 
+    /** POST|GET /api/webhooks/exotel/status */
+    public function statusWebhook(ExotelStatusWebhookRequest $request)
+    {
+        $payload = $request->all();
+
+        $call = $this->calls->findFromWebhook($payload)
+            ?? $this->calls->createFromWebhook($payload);
+
+        $this->calls->updateFromExotel($call, $payload);
+
+        return response()->json([
+            'ok' => true,
+        ]);
+    }
+
+    /** GET /api/calls/stats */
     public function stats()
     {
         try {
-            $this->calls->syncFromExotel($this->exotel->getCallList()['calls']);
+            $response = $this->exotel->getCallList();
+
+            $this->calls->syncFromExotel(
+                $response['calls'] ?? []
+            );
         } catch (Throwable $e) {
-            Log::warning('Exotel sync failed, serving local stats', ['error' => $e->getMessage()]);
+            Log::warning('Exotel sync failed, serving local stats', [
+                'error' => $e->getMessage(),
+            ]);
         }
 
-        return response()->json($this->calls->stats());
+        return response()->json(
+            $this->calls->stats()
+        );
     }
 
     private function refreshExotelCalls(): array|JsonResponse
     {
-
-        if (! Cache::add('exotel:calls-synced', true, now()->addSeconds(10))) {
-            return ['skipped' => true];
+        if (! Cache::add(
+            'exotel:calls-synced',
+            true,
+            now()->addSeconds(10)
+        )) {
+            return [
+                'skipped' => true,
+            ];
         }
 
         try {
             $callList = $this->exotel->getCallList();
-            $synced = $this->calls->syncFromExotel($callList['calls']);
+
+            $synced = $this->calls->syncFromExotel(
+                $callList['calls'] ?? []
+            );
+
             $this->enrichDetails();
 
             return [
                 'reported_total' => $callList['metadata']['Total'] ?? null,
-                'fetched' => count($callList['calls']),
+                'fetched' => count($callList['calls'] ?? []),
                 'synced' => $synced,
             ];
         } catch (Throwable $e) {
             Cache::forget('exotel:calls-synced');
-            Log::error('Could not fetch calls from Exotel', ['error' => $e->getMessage()]);
+
+            Log::error('Could not fetch calls from Exotel', [
+                'error' => $e->getMessage(),
+            ]);
 
             return response()->json([
                 'message' => 'Could not fetch calls from Exotel. Check the Exotel API configuration and try again.',
@@ -252,25 +413,45 @@ class CallController extends Controller
 
     private function enrichDetails(): void
     {
-        // a few per request keeps the list fast; the rest fill in on the next refresh
         Call::query()
-            ->where('status', 'completed')
-            ->whereNotNull('call_sid')
-            ->whereNull('conversation_duration')
+            ->whereHas('latestLog', function (Builder $query) {
+                $query->where('status', 'completed')
+                    ->whereNotNull('call_sid')
+                    ->whereNull('conversation_duration');
+            })
+            ->with('latestLog')
             ->latest('id')
             ->limit(8)
             ->get()
             ->each(function (Call $call) {
                 try {
-                    $this->calls->updateFromExotel($call, $this->exotel->getCallDetails($call->call_sid));
+                    $callSid = $call->latestLog?->call_sid;
+
+                    if (! $callSid) {
+                        return;
+                    }
+
+                    $this->calls->updateFromExotel(
+                        $call,
+                        $this->exotel->getCallDetails($callSid)
+                    );
                 } catch (Throwable $e) {
-                    Log::warning('Call details fetch failed', ['call' => $call->id, 'error' => $e->getMessage()]);
+                    Log::warning('Call details fetch failed', [
+                        'call' => $call->id,
+                        'error' => $e->getMessage(),
+                    ]);
                 }
             });
     }
 
-    private function paginatedResponse(LengthAwarePaginator $paginator, array $exotel): JsonResponse
-    {
-        return response()->json($paginator->toArray() + ['exotel' => $exotel]);
+    private function paginatedResponse(
+        LengthAwarePaginator $paginator,
+        array $exotel
+    ): JsonResponse {
+        return response()->json(
+            $paginator->toArray() + [
+                'exotel' => $exotel,
+            ]
+        );
     }
 }
