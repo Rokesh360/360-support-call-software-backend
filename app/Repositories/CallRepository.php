@@ -194,11 +194,7 @@ class CallRepository
                 );
             }
 
-            $call = $this->findByCallSid($callSid);
-
-            if (! $call) {
-                $call = $this->createFromWebhook($payload);
-            }
+            $call = $this->findFromWebhook($payload) ?? $this->createFromWebhook($payload);
 
             $this->updateFromExotel(
                 $call,
@@ -243,9 +239,12 @@ class CallRepository
     /*
      * Update parent fields and append a child log for log fields.
      */
+
     public function update(Call $call, array $data): Call
     {
         return DB::transaction(function () use ($call, $data) {
+
+            // Update parent calls table
             $parentData = [];
 
             if (array_key_exists('customer_number', $data)) {
@@ -256,41 +255,48 @@ class CallRepository
                 $parentData['agent_id'] = $data['agent_id'];
             }
 
-            if (! empty($parentData)) {
+            if (!empty($parentData)) {
                 $call->update($parentData);
             }
 
-            $logFields = [
-                'disposition',
-                'disposition_reason',
-                'description',
-                'recording_url',
-                'duration',
-                'conversation_duration',
-                'disconnected_by',
-                'started_at',
-                'ended_at',
-                'status',
-                'direction',
-            ];
+            // Map request fields to existing call_logs columns
+            $logData = [];
 
-            $logData = array_intersect_key(
-                $data,
-                array_flip($logFields)
-            );
-
-            if (! empty($logData)) {
-                $latest = $call->latestLog;
-
-                $logData['source'] = 'system';
-                $logData['event_type'] = 'call_updated';
-                $logData['old_status'] = $latest?->status;
-                $logData['new_status'] = $logData['status'] ?? $latest?->status;
-
-                $call->logs()->create($logData);
+            if (array_key_exists('disposition', $data)) {
+                $logData['disposition'] = $data['disposition'];
             }
 
-            return $call->fresh(['agent', 'latestLog']);
+            if (array_key_exists('disposition_reason', $data)) {
+                $logData['disposition_reason'] = $data['disposition_reason'];
+            }
+
+            // notes maps to the existing description column
+            if (array_key_exists('notes', $data)) {
+                $logData['description'] = $data['notes'];
+            }
+
+            if (array_key_exists('query_status', $data)) {
+                $logData['query_status'] = $data['query_status'];
+            }
+
+            // Update the existing latest log instead of creating a new row
+            if (!empty($logData)) {
+
+                $latestLog = $call->logs()
+                    ->latest('id')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($latestLog) {
+                    $latestLog->update($logData);
+                }
+            }
+
+            return $call->fresh([
+                'agent',
+                'latestLog',
+                'logs' => fn($query) => $query->orderBy('id'),
+            ]);
         });
     }
 
@@ -319,24 +325,28 @@ class CallRepository
 
     public function findFromWebhook(array $payload): ?Call
     {
-        $customCallId = $this->customCallId($payload);
         $callSid = $this->callSid($payload);
 
-        if ($callSid !== null) {
-            $call = $this->findByCallSid($callSid);
-
-            if ($call) {
-                return $call;
-            }
+        if ($callSid !== null && ($call = $this->findByCallSid($callSid))) {
+            return $call;
         }
 
-        if ($customCallId !== null) {
-            return Call::query()
-                ->with('latestLog')
-                ->find($customCallId);
+        $customCallId = $this->customCallId($payload);
+        if ($customCallId === null) {
+            return null;
         }
 
-        return null;
+        $call = Call::query()->with('latestLog')->find($customCallId);
+
+        // a parent that already belongs to a different Exotel call is not a match
+        if (
+            $call && $callSid !== null &&
+            $call->logs()->whereNotNull('call_sid')->where('call_sid', '!=', $callSid)->exists()
+        ) {
+            return null;
+        }
+
+        return $call;
     }
 
     public function createFromWebhook(array $payload): Call
@@ -364,23 +374,6 @@ class CallRepository
         $agentId = $agentNumber
             ? $this->findAgentIdByPhone($agentNumber)
             : null;
-
-        if ($agentNumber && $customerNumber !== 'unknown') {
-            $existingCall = Call::query()
-                ->where('agent_number', $agentNumber)
-                ->where('customer_number', $customerNumber)
-                ->first();
-
-            if ($existingCall) {
-                if ($agentId && ! $existingCall->agent_id) {
-                    $existingCall->update([
-                        'agent_id' => $agentId,
-                    ]);
-                }
-
-                return $existingCall;
-            }
-        }
 
         return Call::create([
             'agent_id' => $agentId,
@@ -799,5 +792,23 @@ class CallRepository
         return strlen($digits) > 10
             ? substr($digits, -10)
             : $digits;
+    }
+
+    private function carry(?CallLog $latest): array
+    {
+        return [
+            'call_sid' => $latest?->call_sid,
+            'status' => $latest?->status,
+            'direction' => $latest?->direction,
+            'duration' => $latest?->duration,
+            'conversation_duration' => $latest?->conversation_duration,
+            'disconnected_by' => $latest?->disconnected_by,
+            'recording_url' => $latest?->recording_url,
+            'disposition' => $latest?->disposition,
+            'disposition_reason' => $latest?->disposition_reason,
+            'disposition_at' => $latest?->disposition_at,
+            'started_at' => $latest?->started_at,
+            'ended_at' => $latest?->ended_at,
+        ];
     }
 }

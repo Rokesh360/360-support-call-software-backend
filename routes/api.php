@@ -3,6 +3,7 @@
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CallController;
 use App\Http\Controllers\CallDiversionController;
+use App\Http\Controllers\ContactController;
 use App\Http\Controllers\EmployeeController;
 use Illuminate\Support\Facades\Route;
 
@@ -20,6 +21,14 @@ Route::middleware('admin.token')->group(function () {
     Route::post('/employees', [EmployeeController::class, 'store'])->middleware('throttle:10,1');
     Route::post('/employees/{employee}/exotel-sync', [EmployeeController::class, 'syncExotel'])
         ->middleware('throttle:10,1');
+
+    Route::get('/contacts', [ContactController::class, 'index']);
+    Route::get('/contacts/lookup', [ContactController::class, 'lookup']);
+    Route::post('/contacts', [ContactController::class, 'store'])->middleware('throttle:30,1');
+    Route::get('/contacts/{contact}', [ContactController::class, 'show']);
+    Route::get('/contacts/{contact}/calls', [ContactController::class, 'calls']);
+    Route::patch('/contacts/{contact}', [ContactController::class, 'update']);
+    Route::delete('/contacts/{contact}', [ContactController::class, 'destroy']);
 
     Route::get('/calls', [CallController::class, 'index']);
     Route::get('/calls/failed', [CallController::class, 'failed']);

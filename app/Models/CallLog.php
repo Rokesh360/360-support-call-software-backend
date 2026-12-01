@@ -29,6 +29,50 @@ class CallLog extends Model
         'ended_at',
     ];
 
+    protected $appends = ['display_status', 'outcome_message', 'outcome_tone', 'display_duration'];
+
+    public function getDisplayStatusAttribute(): ?string
+    {
+        if ($this->status === 'completed') {
+            return $this->recording_url ? 'completed' : 'abandoned';
+        }
+
+        return $this->status;
+    }
+
+    public function getOutcomeMessageAttribute(): string
+    {
+        return match (true) {
+            in_array($this->status, ['queued', 'ringing'], true) => 'Call is connecting',
+            $this->status === 'in-progress'                      => 'Call in progress',
+            $this->status === 'completed' && $this->recording_url => 'Call was successful',
+            $this->status === 'completed'                        => 'Client hung-up during call',
+            $this->status === 'busy'                             => 'Number was busy',
+            $this->status === 'canceled'                         => 'Call was canceled',
+            in_array($this->status, ['no-answer', 'failed'], true) => 'Client hung-up before connecting to agent',
+            default                                              => 'Unknown',
+        };
+    }
+
+    public function getOutcomeToneAttribute(): string
+    {
+        return match (true) {
+            in_array($this->status, ['queued', 'ringing', 'in-progress'], true) => 'ok',
+            $this->status === 'completed' && $this->recording_url => 'ok',
+            $this->status === 'completed'                        => 'bad',
+            default                                              => 'warn',
+        };
+    }
+
+    public function getDisplayDurationAttribute(): ?int
+    {
+        if (! $this->recording_url) {
+            return null;
+        }
+
+        return $this->conversation_duration ?? $this->duration;
+    }
+    
     protected function casts(): array
     {
         return [
