@@ -10,6 +10,7 @@ class CallLog extends Model
     protected $fillable = [
         'call_id',
         'call_sid',
+        'event_key',
         'event_type',
         'old_status',
         'new_status',
@@ -30,6 +31,7 @@ class CallLog extends Model
     ];
 
     protected $appends = ['display_status', 'outcome_message', 'outcome_tone', 'display_duration'];
+    protected $hidden = ['event_key'];
 
     public function getDisplayStatusAttribute(): ?string
     {

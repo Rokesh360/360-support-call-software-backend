@@ -8,6 +8,8 @@ use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 
 class ContactRepository
 {
+    public function __construct(private CallRepository $calls) {}
+
     public function paginate(User $user, array $filters = []): LengthAwarePaginator
     {
         $query = Contact::query()
@@ -76,19 +78,30 @@ class ContactRepository
     }
 
     /** Call history for one contact, newest first. */
-    public function calls(Contact $contact, int $perPage = 20): LengthAwarePaginator
+    public function calls(Contact $contact, User $viewer, int $perPage = 20): LengthAwarePaginator
     {
-        return $contact->callsQuery()
-            ->with(['agent', 'latestLog'])
+        $page = $contact->callsQuery()
+            ->with([
+                'latestLog',
+                'logs' => fn($q) => $q->orderBy('id'),
+            ])
             ->orderByDesc('id')
             ->paginate($perPage);
+
+        $this->calls->attachHistoryDetails($page->getCollection(), $viewer);
+
+        return $page;
     }
 
     /** Whitelist of fields a contact request can write. */
     private function payload(array $data): array
     {
         return array_intersect_key($data, array_flip([
-            'name', 'phone', 'email', 'company', 'notes',
+            'name',
+            'phone',
+            'email',
+            'company',
+            'notes',
         ]));
     }
 }

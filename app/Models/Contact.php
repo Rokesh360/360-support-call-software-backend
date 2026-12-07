@@ -49,7 +49,7 @@ class Contact extends Model
     /** Calls made to or from this contact's number. */
     public function callsQuery(): Builder
     {
-        return Call::query()->where('customer_number', 'like', '%' . $this->phone_normalized);
+        return Call::query()->where('contact_id', $this->id);
     }
 
     /** Admins see everything; employees see their own and assigned contacts. */

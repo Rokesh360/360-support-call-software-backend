@@ -4,6 +4,7 @@ namespace App\Repositories;
 
 use App\Models\Call;
 use App\Models\CallLog;
+use App\Models\Contact;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
@@ -21,54 +22,193 @@ class CallRepository
 
     public function paginate(array $filters): LengthAwarePaginator
     {
-        return $this->filteredQuery($filters)
-            ->paginate($filters['per_page'] ?? 20);
+        $page = $this->filteredQuery($filters)->paginate($filters['per_page'] ?? 20);
+        $this->attachHistoryDetails($page->getCollection());
+
+        return $page;
     }
 
     public function ownedBy(User $user): \Closure
     {
         return function (Builder $query) use ($user) {
-            $query->where('agent_id', $user->id);
+            $query->where('user_id', $user->id);
         };
     }
 
-    public function paginateForEmployee(
-        User $user,
-        array $filters
-    ): LengthAwarePaginator {
-        return $this->filteredQuery($filters)
-            ->where('agent_id', $user->id)
+    public function paginateForEmployee(User $user, array $filters): LengthAwarePaginator
+    {
+        $page = $this->filteredQuery($filters)
+            ->where('user_id', $user->id)
             ->paginate($filters['per_page'] ?? 20);
+
+        $this->attachHistoryDetails($page->getCollection(), $user);
+
+        return $page;
     }
 
-    public function paginateFailedForEmployee(
-        User $user
-    ): LengthAwarePaginator {
-        return $this->filteredQuery(['status' => 'failed'])
-            ->where('agent_id', $user->id)
+    public function paginateFailedForEmployee(User $user): LengthAwarePaginator
+    {
+        $page = $this->filteredQuery(['status' => 'failed'])
+            ->where('user_id', $user->id)
             ->paginate(20);
+
+        $this->attachHistoryDetails($page->getCollection(), $user);
+
+        return $page;
     }
 
     public function findForEmployee(User $user, Call $call): ?Call
     {
-        return Call::query()
+        $found = Call::query()
             ->with([
-                'agent',
                 'latestLog',
                 'logs' => fn($query) => $query->orderBy('id'),
             ])
             ->whereKey($call->getKey())
-            ->where('agent_id', $user->id)
+            ->where('user_id', $user->id)
             ->first();
+
+        if ($found) {
+            $this->attachHistoryDetails([$found], $user);
+        }
+
+        return $found;
+    }
+
+    public function attachContactNamesTo(Call $call, ?User $viewer = null): Call
+    {
+        $this->attachHistoryDetails([$call], $viewer);
+
+        return $call;
+    }
+
+    public function attachHistoryDetails(iterable $calls, ?User $viewer = null): void
+    {
+        $calls = new \Illuminate\Database\Eloquent\Collection(collect($calls)->all());
+        $calls->loadMissing([
+            'user:id,name,email,phone,is_admin',
+            'contact:id,name,phone,email,company,assigned_to,created_by',
+            'latestLog',
+            'logs',
+        ]);
+
+        $keys = $calls
+            ->flatMap(fn(Call $c) => [$this->normalizePhone($c->from_number), $this->normalizePhone($c->to_number)])
+            ->filter()->unique()->values();
+
+        $users = User::query()->get(['id', 'name', 'email', 'phone', 'is_admin']);
+        $usersById = $users->keyBy('id');
+        $usersByPhone = $users
+            ->filter(fn(User $u) => $this->normalizePhone($u->phone) !== '')
+            ->keyBy(fn(User $u) => $this->normalizePhone($u->phone));
+
+        $contactsByPhone = $keys->isEmpty()
+            ? collect()
+            : Contact::query()->whereIn('phone_normalized', $keys)
+            ->get(['id', 'name', 'phone', 'email', 'company', 'phone_normalized', 'assigned_to', 'created_by'])
+            ->keyBy('phone_normalized');
+
+        $canSee = fn(?Contact $c) => $c && (! $viewer || $viewer->is_admin
+            || $c->assigned_to === $viewer->id || $c->created_by === $viewer->id);
+
+        $calls->each(function (Call $call) use ($viewer, $usersById, $usersByPhone, $contactsByPhone, $canSee) {
+            $outbound = $call->latestLog?->direction === 'outbound';
+
+            // outbound: from = employee, to = contact. inbound: from = contact, to = employee.
+            $resolve = function (?string $number) use ($usersByPhone, $contactsByPhone, $canSee) {
+                $key = $this->normalizePhone($number);
+                if ($key === '') return [null, null];
+
+                if ($user = $usersByPhone->get($key)) return [$user, null];
+
+                $contact = $contactsByPhone->get($key);
+                return [null, $canSee($contact) ? $contact : null];
+            };
+
+            [$fromUser, $fromContact] = $resolve($call->from_number);
+            [$toUser, $toContact]     = $resolve($call->to_number);
+
+            // cache the ids on the call so later reads and the employee view work
+            $employee = $outbound ? ($fromUser ?? $toUser) : ($toUser ?? $fromUser);
+            $contactModel = $outbound ? ($toContact ?? $fromContact) : ($fromContact ?? $toContact);
+
+            $updates = [];
+            if (! $call->user_id && $employee)         $updates['user_id'] = $employee->id;
+            if (! $call->contact_id && $contactModel)  $updates['contact_id'] = $contactModel->id;
+            if ($updates) {
+                Call::whereKey($call->id)->update($updates);
+                $call->forceFill($updates)->syncOriginal();
+            }
+
+            if (! $canSee($fromContact)) $fromContact = null;
+            if (! $canSee($toContact))   $toContact = null;
+
+            $party = function (?User $u, ?Contact $c, ?string $number) {
+                if ($u) {
+                    return [
+                        'type' => $u->is_admin ? 'admin' : 'employee',
+                        'label' => $u->is_admin ? 'Admin' : 'Employee',
+                        'id' => $u->id,
+                        'name' => $u->name,
+                        'company' => null,
+                    ];
+                }
+                if ($c) {
+                    return [
+                        'type' => 'contact',
+                        'label' => 'Saved contact',
+                        'id' => $c->id,
+                        'name' => $c->name,
+                        'company' => $c->company,
+                    ];
+                }
+                return null;
+            };
+
+            $from = $party($fromUser, $fromContact, $call->from_number);
+            $to   = $party($toUser, $toContact, $call->to_number);
+
+            $call->setAttribute('from_party', $from);
+            $call->setAttribute('to_party', $to);
+            $call->setAttribute('from_label', $from['name'] ?? $call->from_number);
+            $call->setAttribute('to_label', $to['name'] ?? $call->to_number);
+
+            // kept for the details modal and older code
+            $agent = $outbound ? $from : $to;
+            $customer = $outbound ? $to : $from;
+            $initiatedName = $call->logs->map(fn($l) => data_get($l->payload, 'customer_name'))->filter()->first();
+            $customerName = $customer['name'] ?? $initiatedName;
+
+            $call->setRelation('agent', $agent && $agent['type'] !== 'contact' ? $usersById->get($agent['id']) : null);
+            $call->setAttribute('agent_name', $agent['name'] ?? null);
+            $call->setAttribute('agent_label', $agent['name'] ?? 'Unassigned');
+            $call->setAttribute('agent_role', $agent['label'] ?? null);
+            $call->setAttribute('customer_name', $customerName);
+            $call->setAttribute('is_saved_contact', ($customer['type'] ?? null) === 'contact');
+            $call->setAttribute('customer_label', $customerName ?: $call->customer_number);
+            $call->setAttribute('contact', $fromContact ?? $toContact ? [
+                'id' => ($fromContact ?? $toContact)->id,
+                'name' => ($fromContact ?? $toContact)->name,
+                'phone' => ($fromContact ?? $toContact)->phone,
+                'email' => ($fromContact ?? $toContact)->email,
+                'company' => ($fromContact ?? $toContact)->company,
+            ] : null);
+        });
+    }
+
+    public function linkCallsToAgent(User $user): int
+    {
+        return $this->linkCallsToUser($user);
     }
 
     private function filteredQuery(array $filters): Builder
     {
         $query = Call::query()
             ->with([
-                'agent',
+                'user:id,name,email,phone,is_admin',
+                'contact:id,name,phone,email,company,assigned_to,created_by',
                 'latestLog',
-                'logs' => fn($logQuery) => $logQuery->orderBy('id'),
+                'logs' => fn($q) => $q->orderBy('id')
             ])
             ->orderByDesc('created_at')
             ->orderByDesc('id');
@@ -145,10 +285,9 @@ class CallRepository
             $search = $filters['search'];
 
             $query->where(function (Builder $builder) use ($search) {
-                $builder->where('customer_number', 'like', "%{$search}%")
-                    ->orWhereHas('logs', function (Builder $logQuery) use ($search) {
-                        $logQuery->where('call_sid', 'like', "%{$search}%");
-                    });
+                $builder->where('from_number', 'like', "%{$search}%")
+                    ->orWhere('to_number', 'like', "%{$search}%")
+                    ->orWhereHas('logs', fn($q) => $q->where('call_sid', 'like', "%{$search}%"));
             });
         }
 
@@ -163,11 +302,16 @@ class CallRepository
     }
 
     /*
-     * Find an existing parent call using its child log SID.
+     * Find an existing parent call using its Exotel SID.
      */
     private function findByCallSid(string $callSid): ?Call
     {
-        return Call::query()
+        $call = Call::query()
+            ->where('exotel_sid', $callSid)
+            ->with('latestLog')
+            ->first();
+
+        return $call ?? Call::query()
             ->whereHas('logs', function (Builder $query) use ($callSid) {
                 $query->where('call_sid', $callSid);
             })
@@ -178,6 +322,14 @@ class CallRepository
     public function syncFromExotel(array $payloads): int
     {
         $synced = 0;
+
+        usort($payloads, function ($a, $b) {
+            $key = fn($p) => is_array($p)
+                ? [$this->isAgentLeg($p) ? 1 : 0, (string) ($p['StartTime'] ?? $p['DateCreated'] ?? '')]
+                : [2, ''];
+
+            return $key($a) <=> $key($b);
+        });
 
         foreach ($payloads as $payload) {
             if (! is_array($payload)) {
@@ -212,9 +364,10 @@ class CallRepository
     {
         return DB::transaction(function () use ($agentId, $data) {
             $call = Call::create([
-                'agent_id' => $agentId,
-                'agent_number' => $data['agent_number'],
-                'customer_number' => $data['customer_number'],
+                'user_id'     => $agentId,
+                'contact_id'  => $this->findContactIdByPhone($data['customer_number']),
+                'from_number' => $data['agent_number'],
+                'to_number'   => $data['customer_number'],
             ]);
 
             $call->logs()->create([
@@ -232,7 +385,7 @@ class CallRepository
                 ],
             ]);
 
-            return $call->load(['agent', 'latestLog']);
+            return $this->withAgentAlias($call->load(['user', 'latestLog']));
         });
     }
 
@@ -247,12 +400,10 @@ class CallRepository
             // Update parent calls table
             $parentData = [];
 
-            if (array_key_exists('customer_number', $data)) {
-                $parentData['customer_number'] = $data['customer_number'];
-            }
-
-            if (array_key_exists('agent_id', $data)) {
-                $parentData['agent_id'] = $data['agent_id'];
+            foreach (['user_id', 'contact_id'] as $key) {
+                if (array_key_exists($key, $data)) {
+                    $parentData[$key] = $data[$key];
+                }
             }
 
             if (!empty($parentData)) {
@@ -292,11 +443,11 @@ class CallRepository
                 }
             }
 
-            return $call->fresh([
-                'agent',
+            return $this->withAgentAlias($call->fresh([
+                'user',
                 'latestLog',
                 'logs' => fn($query) => $query->orderBy('id'),
-            ]);
+            ]));
         });
     }
 
@@ -319,7 +470,7 @@ class CallRepository
                 'payload' => $data,
             ]);
 
-            return $call->fresh(['agent', 'latestLog']);
+            return $this->withAgentAlias($call->fresh(['user', 'latestLog']));
         });
     }
 
@@ -331,55 +482,43 @@ class CallRepository
             return $call;
         }
 
-        $customCallId = $this->customCallId($payload);
-        if ($customCallId === null) {
-            return null;
+        $parentSid = $this->firstValue($payload, ['ParentCallSid']);
+        if ($parentSid && ($call = $this->findByCallSid((string) $parentSid))) {
+            return $call;
         }
 
-        $call = Call::query()->with('latestLog')->find($customCallId);
+        if (($customCallId = $this->customCallId($payload)) !== null) {
+            $call = Call::query()->with('latestLog')->find($customCallId);
 
-        // a parent that already belongs to a different Exotel call is not a match
-        if (
-            $call && $callSid !== null &&
-            $call->logs()->whereNotNull('call_sid')->where('call_sid', '!=', $callSid)->exists()
-        ) {
-            return null;
+            $belongsElsewhere = $call && $callSid !== null && (
+                ($call->exotel_sid !== null && $call->exotel_sid !== $callSid)
+                || $call->logs()->whereNotNull('call_sid')->where('call_sid', '!=', $callSid)->exists()
+            );
+
+            // a click-to-call parent legitimately owns two SIDs only when the second is its agent leg
+            if ($call && (! $belongsElsewhere || $this->isAgentLeg($payload))) {
+                return $call;
+            }
         }
 
-        return $call;
+        return $this->isAgentLeg($payload)
+            ? $this->findParentForAgentLeg($payload, $callSid)
+            : null;
     }
 
     public function createFromWebhook(array $payload): Call
     {
         $direction = $this->direction($payload);
+        [$from, $to] = $this->numbers($payload);
 
-        $from = $this->firstValue($payload, [
-            'From',
-            'CallFrom',
-            'Caller',
-        ]);
+        $attributes = ['from_number' => $from, 'to_number' => $to]
+            + $this->partyIds($direction, $from, $to);
 
-        $to = $this->firstValue($payload, [
-            'To',
-            'CallTo',
-            'DialledTo',
-        ]);
+        $callSid = $this->callSid($payload);
 
-        $customerNumber = $direction === 'outbound'
-            ? ($to ?: 'unknown')
-            : ($from ?: 'unknown');
-
-        $agentNumber = $this->agentNumber($payload, $direction);
-
-        $agentId = $agentNumber
-            ? $this->findAgentIdByPhone($agentNumber)
-            : null;
-
-        return Call::create([
-            'agent_id' => $agentId,
-            'agent_number' => $agentNumber,
-            'customer_number' => $customerNumber,
-        ]);
+        return $callSid
+            ? Call::query()->firstOrCreate(['exotel_sid' => $callSid], $attributes)
+            : Call::create($attributes);
     }
 
     public function updateFromExotel(
@@ -394,54 +533,41 @@ class CallRepository
         ) {
             $callSid = $this->callSid($payload);
 
-            // Use the latest log for this particular Exotel call SID.
-            // Do not accidentally use another call's details from the same parent.
+            // is this SID a secondary leg of a conversation we already track?
+            $known = $callSid ? $call->logs()->where('call_sid', $callSid)->value('leg') : null;
+            $isAgentLeg = $known !== null
+                ? $known === 'agent'
+                : ($callSid !== null
+                    && $this->isAgentLeg($payload)
+                    && $call->exotel_sid !== $callSid
+                    && $call->latestLog?->direction === 'outbound');
+
             $latest = $callSid
-                ? $call->logs()
-                ->where('call_sid', $callSid)
-                ->latest('id')
-                ->first()
+                ? ($call->logs()->where('call_sid', $callSid)->latest('id')->first()
+                    ?? ($isAgentLeg ? null : $call->latestLog))
                 : $call->latestLog;
 
             $direction = $this->hasDirection($payload)
                 ? $this->direction($payload)
                 : ($latest?->direction ?? 'inbound');
 
-            $from = $this->firstValue($payload, [
-                'From',
-                'CallFrom',
-                'Caller',
-            ]);
-
-            $to = $this->firstValue($payload, [
-                'To',
-                'CallTo',
-                'DialledTo',
-            ]);
-
-            $customerNumber = $direction === 'outbound'
-                ? $to
-                : $from;
-
-            $agentNumber = $this->agentNumber($payload, $direction);
-
-            // Resolve the employee using their registered phone number.
-            $agentId = $agentNumber
-                ? $this->findAgentIdByPhone($agentNumber)
-                : null;
+            [$from, $to] = $this->numbers($payload);
 
             $parentData = [];
 
-            if ($customerNumber && $customerNumber !== 'unknown') {
-                $parentData['customer_number'] = $customerNumber;
-            }
+            if ($isAgentLeg) {
+                // a secondary leg never rewrites the conversation; it only helps identify the employee
+                if (! $call->user_id && $to && ($uid = $this->findUserIdByPhone($to))) {
+                    $parentData['user_id'] = $uid;
+                }
+            } else {
+                $ids = $this->partyIds($direction, $from, $to);
 
-            if ($agentNumber) {
-                $parentData['agent_number'] = $agentNumber;
-            }
-
-            if ($agentId) {
-                $parentData['agent_id'] = $agentId;
+                if ($callSid !== null && $call->exotel_sid !== $callSid) $parentData['exotel_sid'] = $callSid;
+                if (! $call->from_number && $from) $parentData['from_number'] = $from;
+                if (! $call->to_number && $to)     $parentData['to_number']   = $to;
+                if (! $call->user_id && $ids['user_id'])       $parentData['user_id'] = $ids['user_id'];
+                if (! $call->contact_id && $ids['contact_id']) $parentData['contact_id'] = $ids['contact_id'];
             }
 
             if (! empty($parentData)) {
@@ -461,6 +587,14 @@ class CallRepository
             }
 
             $eventType = $payload['EventType'] ?? 'call_status';
+            $eventKey = $callSid
+                ? hash('sha256', json_encode([$callSid, $eventType, $status], JSON_THROW_ON_ERROR))
+                : null;
+
+            $startedAt  = $this->time($payload, ['StartTime', 'StartTimeUTC', 'DateCreated']) ?? $latest?->started_at;
+            $endedAt    = $this->time($payload, ['EndTime', 'EndTimeUTC']) ?? $latest?->ended_at;
+            $convo      = $this->conversationDuration($payload) ?? $latest?->conversation_duration;
+            $answeredAt = $this->answeredAt($payload, $status, $latest?->answered_at, $startedAt, $endedAt, $convo);
 
             $logData = [
                 'event_type' => $eventType,
@@ -469,35 +603,29 @@ class CallRepository
                 'source' => 'exotel',
                 'direction' => $direction,
                 'duration' => $duration ?? $latest?->duration,
-                'conversation_duration' => $this->conversationDuration($payload)
-                    ?? $latest?->conversation_duration,
+                'conversation_duration' => $convo,
                 'disconnected_by' => data_get($payload, 'Details.DisconnectedBy')
                     ?? ($payload['DisconnectedBy'] ?? $latest?->disconnected_by),
                 'recording_url' => $this->recordingUrl($payload)
                     ?? $latest?->recording_url,
-                'started_at' => $this->time($payload, [
-                    'StartTime',
-                    'StartTimeUTC',
-                    'DateCreated',
-                ]) ?? $latest?->started_at,
-                'ended_at' => $this->time($payload, [
-                    'EndTime',
-                    'EndTimeUTC',
-                ]) ?? $latest?->ended_at,
+                'answered_at' => $answeredAt,
+                'leg' => $isAgentLeg ? 'agent' : 'primary',
+                'started_at'  => $startedAt,
+                'ended_at'    => $endedAt,
                 'payload' => $payload,
                 'description' => 'Call status updated from Exotel.',
             ];
 
             if ($callSid) {
                 /*
-             * Idempotency:
-             * The same SID + event type + status should update the
-             * existing log, not insert another duplicate.
-             *
-             * A different status or event type remains a separate
-             * history entry.
-             */
+                 * The same SID, event type, and status is a retry;
+                 * a different status or event remains a history entry.
+                 */
                 $existingLog = $call->logs()
+                    ->where('event_key', $eventKey)
+                    ->first();
+
+                $existingLog ??= $call->logs()
                     ->where('call_sid', $callSid)
                     ->where('event_type', $eventType)
                     ->where('status', $status)
@@ -505,12 +633,17 @@ class CallRepository
                     ->first();
 
                 if ($existingLog) {
-                    $existingLog->update($logData);
-                } else {
-                    $call->logs()->create(array_merge($logData, [
-                        'call_sid' => $callSid,
-                        'old_status' => $latest?->status,
+                    $existingLog->update(array_merge($logData, [
+                        'event_key' => $eventKey,
                     ]));
+                } else {
+                    $call->logs()->firstOrCreate(
+                        ['event_key' => $eventKey],
+                        array_merge($logData, [
+                            'call_sid' => $callSid,
+                            'old_status' => $latest?->status,
+                        ])
+                    );
                 }
             } else {
                 // No SID: do not attempt to match an unrelated call log.
@@ -520,8 +653,43 @@ class CallRepository
                 ]));
             }
 
-            return $call->fresh(['agent', 'latestLog']);
+            if (! $isAgentLeg && $direction === 'outbound') {
+                $this->absorbOrphanLegs($call, $this->legStart($payload) ?? $call->latestLog?->started_at);
+            }
+
+            return $this->withAgentAlias($call->fresh(['user', 'latestLog']));
         });
+    }
+
+    private function answeredAt(array $payload, ?string $status, $existing, $startedAt, $endedAt, ?int $convo): ?string
+    {
+        if (in_array($status, self::UNSUCCESSFUL, true)) {
+            return null;
+        }
+
+        // 1. explicit answer time from Exotel, if present
+        if ($t = $this->time($payload, ['AnswerTime', 'AnsweredAt', 'AnswerTimeUTC'])) {
+            return $t;
+        }
+
+        // 2. talk time ended when the call ended
+        if ($convo > 0 && $endedAt) {
+            return Carbon::parse($endedAt, 'UTC')->subSeconds($convo)->toDateTimeString();
+        }
+
+        // 3. keep what we already stored
+        if ($existing) {
+            return Carbon::parse($existing)->utc()->toDateTimeString();
+        }
+
+        // 4. live "answered" webhook
+        if (strtolower((string) ($payload['EventType'] ?? '')) === 'answered') {
+            return $startedAt
+                ? Carbon::parse($startedAt, 'UTC')->toDateTimeString()
+                : now()->utc()->toDateTimeString();
+        }
+
+        return null;
     }
 
     public function stats(): array
@@ -738,77 +906,147 @@ class CallRepository
         return null;
     }
 
-    private function agentNumber(
-        array $payload,
-        string $direction
-    ): ?string {
-        // Prefer an explicitly supplied agent number.
-        $agentNumber = $this->firstValue($payload, [
-            'agent_number',
-            'AgentNumber',
-        ]);
-
-        if ($agentNumber !== null) {
-            return (string) $agentNumber;
-        }
-
-        if ($direction === 'outbound') {
-            return $this->firstValue($payload, [
-                'From',
-                'CallFrom',
-                'Caller',
-            ]);
-        }
-
-        return $this->firstValue($payload, [
-            'To',
-            'CallTo',
-            'DialledTo',
-        ]);
+    private function numbers(array $payload): array
+    {
+        return [
+            $this->firstValue($payload, ['From', 'CallFrom', 'Caller']),
+            $this->firstValue($payload, ['To', 'CallTo', 'DialledTo']),
+        ];
     }
 
-    private function findAgentIdByPhone(string $phone): ?int
+    private function partyIds(string $direction, ?string $from, ?string $to): array
     {
-        $normalizedPhone = $this->normalizePhone($phone);
+        [$agent, $customer] = $direction === 'outbound' ? [$from, $to] : [$to, $from];
 
-        if ($normalizedPhone === '') {
-            return null;
-        }
+        return [
+            'user_id'    => $agent ? $this->findUserIdByPhone($agent) : null,
+            'contact_id' => $customer ? $this->findContactIdByPhone($customer) : null,
+        ];
+    }
 
-        return User::query()
-            ->whereNotNull('phone')
-            ->get(['id', 'phone'])
-            ->first(function (User $user) use ($normalizedPhone) {
-                return $this->normalizePhone($user->phone) === $normalizedPhone;
-            })
-            ?->id;
+    private function findUserIdByPhone(string $phone): ?int
+    {
+        $key = $this->normalizePhone($phone);
+        if ($key === '') return null;
+
+        return User::whereNotNull('phone')->get(['id', 'phone'])
+            ->first(fn(User $u) => $this->normalizePhone($u->phone) === $key)?->id;
+    }
+
+    private function findContactIdByPhone(string $phone): ?int
+    {
+        $key = $this->normalizePhone($phone);
+
+        return $key === '' ? null : Contact::where('phone_normalized', $key)->value('id');
+    }
+
+    /** Link older calls when an employee or contact is created or its phone changes. */
+    public function linkCallsToUser(User $user): int
+    {
+        return $this->linkParty('user_id', $user->id, $user->phone);
+    }
+
+    private function withAgentAlias(Call $call): Call
+    {
+        $call->loadMissing('user');
+        $call->setRelation('agent', $call->user);
+
+        return $call;
+    }
+
+    public function linkCallsToContact(Contact $contact): int
+    {
+        return $this->linkParty('contact_id', $contact->id, $contact->phone);
+    }
+
+    // $fromDirection = the direction in which this party appears as the "from" number
+    private function linkParty(string $column, int $id, ?string $phone): int
+    {
+        $key = $this->normalizePhone($phone);
+        if ($key === '') return 0;
+
+        return Call::query()
+            ->whereNull($column)
+            ->where(fn($q) => $q->where('from_normalized', $key)->orWhere('to_normalized', $key))
+            ->update([$column => $id]);
     }
 
     private function normalizePhone(?string $phone): string
     {
-        $digits = preg_replace('/\D+/', '', (string) $phone);
-
-        // Compare the last 10 digits to handle country codes such as +91.
-        return strlen($digits) > 10
-            ? substr($digits, -10)
-            : $digits;
+        return Contact::normalizePhone($phone);
     }
 
-    private function carry(?CallLog $latest): array
+    /** Exotel's callback leg to the employee: inbound, and "From" is our own ExoPhone. */
+    private function isAgentLeg(array $payload): bool
     {
-        return [
-            'call_sid' => $latest?->call_sid,
-            'status' => $latest?->status,
-            'direction' => $latest?->direction,
-            'duration' => $latest?->duration,
-            'conversation_duration' => $latest?->conversation_duration,
-            'disconnected_by' => $latest?->disconnected_by,
-            'recording_url' => $latest?->recording_url,
-            'disposition' => $latest?->disposition,
-            'disposition_reason' => $latest?->disposition_reason,
-            'disposition_at' => $latest?->disposition_at,
-            'started_at' => $latest?->started_at,
-            'ended_at' => $latest?->ended_at,
-        ];
+        if (! $this->hasDirection($payload) || $this->direction($payload) !== 'inbound') {
+            return false;
+        }
+
+        $from = $this->normalizePhone($this->numbers($payload)[0]);
+        $exo  = $this->normalizePhone($this->firstValue($payload, ['PhoneNumber', 'ExotelNumber']));
+
+        return $exo !== '' && $from === $exo;
+    }
+
+    private function legStart(array $payload): ?Carbon
+    {
+        $t = $this->time($payload, ['StartTime', 'StartTimeUTC', 'DateCreated']);
+
+        return $t ? Carbon::parse($t, 'UTC') : null;
+    }
+
+    /** The outbound call this agent leg belongs to, matched by start time. */
+    private function findParentForAgentLeg(array $payload, ?string $callSid): ?Call
+    {
+        $start = $this->legStart($payload);
+        if (! $start) return null;
+
+        $from = $start->copy()->subSeconds(120);
+        $to   = $start->copy()->addSeconds(30);
+        $agent = $this->normalizePhone($this->numbers($payload)[1]);
+
+        $candidates = Call::query()
+            ->when($callSid, fn($q) => $q->where(
+                fn($w) => $w->whereNull('exotel_sid')->orWhere('exotel_sid', '!=', $callSid)
+            ))
+            ->whereHas('latestLog', fn($l) => $l
+                ->where('call_logs.direction', 'outbound')
+                ->where(fn($w) => $w
+                    ->whereBetween('call_logs.started_at', [$from, $to])
+                    ->orWhere(fn($n) => $n->whereNull('call_logs.started_at')
+                        ->whereBetween('call_logs.created_at', [$from, $to]))))
+            ->with('user:id,phone')
+            ->get()
+            ->sortByDesc('id');
+
+        // prefer the call whose employee owns the number that was rung
+        return $candidates->first(fn($c) => $agent !== '' && $this->normalizePhone($c->user?->phone) === $agent)
+            ?? $candidates->first();
+    }
+
+    /** If the agent leg arrived first and became its own call, fold it into the real one. */
+    private function absorbOrphanLegs(Call $parent, ?Carbon $start): void
+    {
+        if (! $start) return;
+
+        $orphans = Call::query()
+            ->where('id', '!=', $parent->id)
+            ->whereHas('logs', fn($l) => $l
+                ->where('call_logs.direction', 'inbound')
+                ->whereBetween('call_logs.started_at', [$start->copy()->subSeconds(5), $start->copy()->addSeconds(120)]))
+            ->with('logs')
+            ->get()
+            ->filter(fn(Call $c) => $c->logs->isNotEmpty()
+                && $c->logs->every(fn($l) => is_array($l->payload) && $this->isAgentLeg($l->payload)));
+
+        foreach ($orphans as $orphan) {
+            if (! $parent->user_id && $orphan->user_id) {
+                $parent->update(['user_id' => $orphan->user_id]);
+            }
+
+            CallLog::where('call_id', $orphan->id)->update(['call_id' => $parent->id, 'leg' => 'agent']);
+            $orphan->delete();
+        }
     }
 }

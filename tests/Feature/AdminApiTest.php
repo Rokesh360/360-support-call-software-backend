@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Call;
+use App\Models\Contact;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -233,7 +234,9 @@ class AdminApiTest extends TestCase
             ]),
         ]);
 
-        $admin = User::factory()->create();
+        $admin = User::factory()->create([
+            'phone' => '+919876543211',
+        ]);
         $admin->forceFill(['is_admin' => true])->save();
 
         $this->withToken($this->loginToken($admin->email))
@@ -243,17 +246,102 @@ class AdminApiTest extends TestCase
             ->assertJsonPath('exotel.reported_total', 1)
             ->assertJsonPath('exotel.fetched', 1)
             ->assertJsonPath('exotel.synced', 1)
-            ->assertJsonPath('data.0.call_sid', 'exotel-listed-call-123')
+            ->assertJsonPath('data.0.exotel_sid', 'exotel-listed-call-123')
             ->assertJsonPath('data.0.customer_number', '+919876543210')
             ->assertJsonPath('data.0.agent_number', '+919876543211')
-            ->assertJsonPath('data.0.duration', 45)
-            ->assertJsonPath('data.0.recording_url', 'https://cdn.example.com/call.mp3');
+            ->assertJsonPath('data.0.agent.id', $admin->id)
+            ->assertJsonPath('data.0.latest_log.call_sid', 'exotel-listed-call-123')
+            ->assertJsonPath('data.0.latest_log.duration', 45)
+            ->assertJsonPath('data.0.latest_log.recording_url', 'https://cdn.example.com/call.mp3');
 
         $this->assertDatabaseHas('calls', [
+            'exotel_sid' => 'exotel-listed-call-123',
+            'from_number' => '+919876543211',
+            'to_number' => '+919876543210',
+            'user_id' => $admin->id,
+        ]);
+        $this->assertDatabaseHas('call_logs', [
             'call_sid' => 'exotel-listed-call-123',
             'status' => 'completed',
             'direction' => 'outbound',
         ]);
+    }
+
+    public function test_admin_call_history_resolves_employee_and_contact_by_phone_when_ids_are_missing(): void
+    {
+        config([
+            'exotel.sid' => 'test-account',
+            'exotel.api_key' => 'test-key',
+            'exotel.api_token' => 'test-token',
+            'exotel.subdomain' => 'api.in.exotel.com',
+        ]);
+        Http::fake([
+            'https://api.in.exotel.com/v1/Accounts/test-account/Calls.json*' => Http::response([
+                'Metadata' => ['NextPageUri' => null],
+                'Calls' => [],
+            ]),
+        ]);
+
+        $admin = User::factory()->create();
+        $admin->forceFill(['is_admin' => true])->save();
+        $call = Call::create([
+            'from_number' => '09876543211',
+            'to_number' => '09876543210',
+        ]);
+        $call->logs()->create([
+            'event_type' => 'call_status',
+            'direction' => 'outbound',
+            'status' => 'completed',
+        ]);
+
+        $employee = User::factory()->create([
+            'name' => 'Call Employee',
+            'phone' => '+919876543211',
+        ]);
+        $contact = Contact::create([
+            'name' => 'Call Customer',
+            'phone' => '+919876543210',
+            'created_by' => $admin->id,
+        ]);
+
+        $this->withToken($this->loginToken($admin->email))
+            ->getJson('/api/calls')
+            ->assertOk()
+            ->assertJsonPath('data.0.id', $call->id)
+            ->assertJsonPath('data.0.user_id', $employee->id)
+            ->assertJsonPath('data.0.agent.id', $employee->id)
+            ->assertJsonPath('data.0.agent.name', $employee->name)
+            ->assertJsonPath('data.0.agent_name', $employee->name)
+            ->assertJsonPath('data.0.contact_id', $contact->id)
+            ->assertJsonPath('data.0.contact.id', $contact->id)
+            ->assertJsonPath('data.0.customer_name', $contact->name);
+    }
+
+    public function test_call_history_returns_local_calls_and_exposes_exotel_sync_failure(): void
+    {
+        config([
+            'exotel.sid' => 'test-account',
+            'exotel.api_key' => 'test-key',
+            'exotel.api_token' => 'test-token',
+            'exotel.subdomain' => 'api.in.exotel.com',
+        ]);
+        Http::fake([
+            'https://api.in.exotel.com/v1/Accounts/test-account/Calls.json*' => Http::response([], 401),
+        ]);
+
+        $admin = User::factory()->create();
+        $admin->forceFill(['is_admin' => true])->save();
+        $call = Call::create([
+            'from_number' => '08040269589',
+            'to_number' => '08925927110',
+        ]);
+
+        $this->withToken($this->loginToken($admin->email))
+            ->getJson('/api/calls')
+            ->assertOk()
+            ->assertJsonPath('data.0.id', $call->id)
+            ->assertJsonPath('exotel.sync_status', 'failed')
+            ->assertJsonPath('exotel.error', 'Exotel rejected the request (HTTP 401). Check the API key, token, and account SID.');
     }
 
     public function test_admin_call_list_imports_all_exotel_pages_and_call_statuses(): void
@@ -298,6 +386,14 @@ class AdminApiTest extends TestCase
 
         $admin = User::factory()->create();
         $admin->forceFill(['is_admin' => true])->save();
+        $employee = User::factory()->create([
+            'phone' => '+919876543211',
+        ]);
+        $contact = Contact::create([
+            'name' => 'Synced Customer',
+            'phone' => '+919876543210',
+            'created_by' => $admin->id,
+        ]);
 
         $this->withToken($this->loginToken($admin->email))
             ->getJson('/api/calls')
@@ -306,9 +402,41 @@ class AdminApiTest extends TestCase
             ->assertJsonPath('exotel.fetched', 3)
             ->assertJsonPath('exotel.synced', 3);
 
-        $this->assertDatabaseHas('calls', ['call_sid' => 'exotel-failed-call', 'status' => 'failed']);
-        $this->assertDatabaseHas('calls', ['call_sid' => 'exotel-inbound-call', 'direction' => 'inbound']);
-        $this->assertDatabaseHas('calls', ['call_sid' => 'exotel-active-call', 'status' => 'in-progress']);
+        $this->assertDatabaseHas('calls', [
+            'exotel_sid' => 'exotel-failed-call',
+            'from_number' => '+919876543211',
+            'to_number' => '+919876543210',
+            'user_id' => $employee->id,
+            'contact_id' => $contact->id,
+        ]);
+        $this->assertDatabaseHas('calls', [
+            'exotel_sid' => 'exotel-inbound-call',
+            'from_number' => '+919876543210',
+            'to_number' => '+919876543211',
+            'user_id' => $employee->id,
+            'contact_id' => $contact->id,
+        ]);
+        $this->assertDatabaseHas('calls', [
+            'exotel_sid' => 'exotel-active-call',
+            'from_number' => '+919876543211',
+            'to_number' => '+919876543212',
+        ]);
+
+        $this->assertDatabaseHas('call_logs', [
+            'call_sid' => 'exotel-failed-call',
+            'direction' => 'outbound',
+            'status' => 'failed',
+        ]);
+        $this->assertDatabaseHas('call_logs', [
+            'call_sid' => 'exotel-inbound-call',
+            'direction' => 'inbound',
+            'status' => 'completed',
+        ]);
+        $this->assertDatabaseHas('call_logs', [
+            'call_sid' => 'exotel-active-call',
+            'direction' => 'outbound',
+            'status' => 'in-progress',
+        ]);
     }
 
     public function test_answered_exotel_webhook_marks_call_in_progress(): void
@@ -316,16 +444,14 @@ class AdminApiTest extends TestCase
         config(['exotel.webhook_secret' => 'test-webhook-secret']);
 
         $call = Call::create([
-            'call_sid' => 'exotel-active-webhook',
-            'direction' => 'outbound',
             'customer_number' => '+919876543210',
             'agent_number' => '+919876543211',
-            'status' => 'queued',
         ]);
 
         $this->withHeader('X-Exotel-Webhook-Secret', 'test-webhook-secret')
             ->postJson('/api/webhooks/exotel/status', [
-                'CallSid' => $call->call_sid,
+                'CallSid' => 'exotel-active-webhook',
+                'CustomField' => (string) $call->id,
                 'EventType' => 'answered',
                 'Status' => 'in-progress',
                 'Direction' => 'outbound-api',
@@ -336,7 +462,96 @@ class AdminApiTest extends TestCase
 
         $this->assertDatabaseHas('calls', [
             'id' => $call->id,
+            'exotel_sid' => 'exotel-active-webhook',
+        ]);
+
+        $this->assertDatabaseHas('call_logs', [
+            'call_id' => $call->id,
+            'call_sid' => 'exotel-active-webhook',
+            'direction' => 'outbound',
             'status' => 'in-progress',
+        ]);
+    }
+
+    public function test_inbound_webhook_retries_keep_one_call_and_log_each_distinct_status_once(): void
+    {
+        config(['exotel.webhook_secret' => 'test-webhook-secret']);
+
+        $payload = [
+            'CallSid' => 'exotel-inbound-unique',
+            'Direction' => 'inbound',
+            'From' => '+919876543210',
+            'To' => '+919876543211',
+            'EventType' => 'call_status',
+            'Status' => 'ringing',
+        ];
+
+        $this->withHeader('X-Exotel-Webhook-Secret', 'test-webhook-secret')
+            ->postJson('/api/webhooks/exotel/status', $payload)
+            ->assertOk();
+        $this->postJson('/api/webhooks/exotel/status', $payload)->assertOk();
+
+        $payload['Status'] = 'completed';
+        $this->postJson('/api/webhooks/exotel/status', $payload)->assertOk();
+        $this->postJson('/api/webhooks/exotel/status', $payload)->assertOk();
+
+        $this->assertDatabaseCount('calls', 1);
+        $this->assertDatabaseCount('call_logs', 2);
+        $this->assertDatabaseHas('calls', [
+            'exotel_sid' => 'exotel-inbound-unique',
+            'customer_number' => '+919876543210',
+            'agent_number' => '+919876543211',
+        ]);
+        $this->assertDatabaseHas('call_logs', [
+            'call_sid' => 'exotel-inbound-unique',
+            'direction' => 'inbound',
+            'status' => 'ringing',
+        ]);
+        $this->assertDatabaseHas('call_logs', [
+            'call_sid' => 'exotel-inbound-unique',
+            'direction' => 'inbound',
+            'status' => 'completed',
+        ]);
+    }
+
+    public function test_outbound_webhook_attaches_to_the_existing_dial_record(): void
+    {
+        config(['exotel.webhook_secret' => 'test-webhook-secret']);
+
+        $employee = User::factory()->create();
+        $repository = app(\App\Repositories\CallRepository::class);
+        $call = $repository->createOutgoing($employee->id, [
+            'agent_number' => '+919876543211',
+            'customer_number' => '+919876543210',
+        ]);
+
+        $payload = [
+            'Sid' => 'exotel-outbound-unique',
+            'CustomField' => (string) $call->id,
+            'Direction' => 'outbound-api',
+            'CallFrom' => '+919876543211',
+            'CallTo' => '+919876543210',
+            'EventType' => 'answered',
+            'Status' => 'in-progress',
+        ];
+
+        $this->withHeader('X-Exotel-Webhook-Secret', 'test-webhook-secret')
+            ->postJson('/api/webhooks/exotel/status', $payload)
+            ->assertOk();
+        $this->postJson('/api/webhooks/exotel/status', $payload)->assertOk();
+
+        $this->assertDatabaseCount('calls', 1);
+        $this->assertDatabaseCount('call_logs', 2);
+        $this->assertDatabaseHas('calls', [
+            'id' => $call->id,
+            'exotel_sid' => 'exotel-outbound-unique',
+        ]);
+        $this->assertDatabaseHas('call_logs', [
+            'call_id' => $call->id,
+            'call_sid' => 'exotel-outbound-unique',
+            'direction' => 'outbound',
+            'status' => 'in-progress',
+            'old_status' => 'queued',
         ]);
     }
 

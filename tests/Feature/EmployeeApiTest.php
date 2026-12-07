@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Call;
+use App\Models\Contact;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as ClientRequest;
@@ -110,6 +111,13 @@ class EmployeeApiTest extends TestCase
             'email' => 'agent@example.com',
             'phone' => '+919876543210',
         ]);
+        $contact = Contact::create([
+            'name' => 'Customer One',
+            'phone' => '+919876543212',
+            'email' => 'customer@example.com',
+            'company' => 'Example Co',
+            'created_by' => $employee->id,
+        ]);
         $anotherEmployee = User::factory()->create(['phone' => '+919876543211']);
         $token = $this->postJson('/api/employee/login', [
             'email' => 'agent@example.com',
@@ -120,7 +128,7 @@ class EmployeeApiTest extends TestCase
             'agent_id' => $employee->id,
             'direction' => 'outbound',
             'agent_number' => '+919876543210',
-            'customer_number' => '+919876543212',
+            'customer_number' => $contact->phone,
             'status' => 'completed',
         ]);
         $importedCall = Call::create([
@@ -137,12 +145,23 @@ class EmployeeApiTest extends TestCase
             'status' => 'completed',
         ]);
 
-        $this->withToken($token)
-            ->getJson('/api/employee/calls')
-            ->assertOk()
+        $history = $this->withToken($token)
+            ->getJson('/api/employee/calls');
+
+        $history->assertOk()
             ->assertJsonCount(2, 'data')
             ->assertJsonFragment(['id' => $ownedCall->id])
             ->assertJsonFragment(['id' => $importedCall->id]);
+
+        $ownedHistory = collect($history->json('data'))->firstWhere('id', $ownedCall->id);
+        $this->assertNotNull($ownedHistory);
+        $this->assertSame($employee->id, $ownedHistory['agent']['id']);
+        $this->assertSame($employee->name, $ownedHistory['agent']['name']);
+        $this->assertSame($employee->email, $ownedHistory['agent']['email']);
+        $this->assertSame($contact->id, $ownedHistory['contact']['id']);
+        $this->assertSame($contact->name, $ownedHistory['contact']['name']);
+        $this->assertSame($contact->phone, $ownedHistory['contact']['phone']);
+        $this->assertSame($contact->name, $ownedHistory['customer_name']);
 
         $this->withToken($token)
             ->getJson('/api/employee/calls/failed')

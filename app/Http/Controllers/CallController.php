@@ -32,10 +32,6 @@ class CallController extends Controller
     {
         $exotel = $this->refreshExotelCalls();
 
-        if ($exotel instanceof JsonResponse) {
-            return $exotel;
-        }
-
         return $this->paginatedResponse(
             $this->calls->paginate($request->validated()),
             $exotel
@@ -46,10 +42,6 @@ class CallController extends Controller
     public function failed()
     {
         $exotel = $this->refreshExotelCalls();
-
-        if ($exotel instanceof JsonResponse) {
-            return $exotel;
-        }
 
         return $this->paginatedResponse(
             $this->calls->paginateFailed(),
@@ -149,11 +141,15 @@ class CallController extends Controller
     /** GET /api/calls/{call} */
     public function show(Call $call)
     {
-        return $call->load([
-            'agent',
+        $call->load([
+            'user',
             'latestLog',
             'logs' => fn($query) => $query->orderBy('id'),
         ]);
+
+        $this->calls->attachContactNamesTo($call);
+
+        return $call;
     }
 
     /** PATCH /api/employee/calls/{call} */
@@ -186,7 +182,7 @@ class CallController extends Controller
         $user = $request->user();
 
         $base = fn() => Call::query()
-            ->where('agent_id', $user->id);
+            ->where('user_id', $user->id);
 
         $pending = fn() => $base()->whereHas(
             'latestLog',
@@ -372,7 +368,7 @@ class CallController extends Controller
         );
     }
 
-    private function refreshExotelCalls(): array|JsonResponse
+    private function refreshExotelCalls(): array
     {
         if (! Cache::add(
             'exotel:calls-synced',
@@ -380,6 +376,11 @@ class CallController extends Controller
             now()->addSeconds(10)
         )) {
             return [
+                'reported_total' => null,
+                'fetched' => 0,
+                'synced' => 0,
+                'sync_status' => 'skipped',
+                'error' => null,
                 'skipped' => true,
             ];
         }
@@ -397,6 +398,8 @@ class CallController extends Controller
                 'reported_total' => $callList['metadata']['Total'] ?? null,
                 'fetched' => count($callList['calls'] ?? []),
                 'synced' => $synced,
+                'sync_status' => 'completed',
+                'error' => null,
             ];
         } catch (Throwable $e) {
             Cache::forget('exotel:calls-synced');
@@ -405,10 +408,37 @@ class CallController extends Controller
                 'error' => $e->getMessage(),
             ]);
 
-            return response()->json([
-                'message' => 'Could not fetch calls from Exotel. Check the Exotel API configuration and try again.',
-            ], 502);
+            return [
+                'reported_total' => null,
+                'fetched' => 0,
+                'synced' => 0,
+                'sync_status' => 'failed',
+                'error' => $this->exotelFailureMessage($e),
+            ];
         }
+    }
+
+    private function exotelFailureMessage(Throwable $exception): string
+    {
+        if ($exception instanceof \Illuminate\Http\Client\ConnectionException) {
+            return 'Could not connect to Exotel. Check the network and Exotel API endpoint.';
+        }
+
+        if (preg_match('/HTTP (\d{3})/', $exception->getMessage(), $matches) === 1) {
+            $status = (int) $matches[1];
+
+            return match ($status) {
+                401, 403 => "Exotel rejected the request (HTTP {$status}). Check the API key, token, and account SID.",
+                404 => 'Exotel API endpoint was not found (HTTP 404). Check the account SID and subdomain.',
+                default => "Exotel request failed with HTTP {$status}.",
+            };
+        }
+
+        if (str_starts_with($exception->getMessage(), 'Exotel configuration is missing ')) {
+            return $exception->getMessage();
+        }
+
+        return 'Exotel sync failed unexpectedly. Check the backend log for details.';
     }
 
     private function enrichDetails(): void

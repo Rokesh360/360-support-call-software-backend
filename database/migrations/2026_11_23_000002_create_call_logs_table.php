@@ -1,4 +1,3 @@
-
 <?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -11,16 +10,11 @@ return new class extends Migration
     {
         Schema::create('call_logs', function (Blueprint $table) {
             $table->id();
+            $table->foreignId('call_id')->constrained('calls')->cascadeOnDelete();
 
-            // Parent relationship
-            $table->foreignId('call_id')
-                ->constrained('calls')
-                ->cascadeOnDelete();
-
-            // Exotel information
             $table->string('call_sid')->nullable()->index();
+            $table->string('event_key', 64)->nullable()->unique();
 
-            // Event history
             $table->string('event_type');
             $table->string('old_status')->nullable();
             $table->string('new_status')->nullable();
@@ -28,30 +22,21 @@ return new class extends Migration
             $table->string('source')->default('system');
             $table->json('payload')->nullable();
 
-            // Call information
-            $table->enum('direction', ['outbound', 'inbound'])
-                ->nullable();
-
+            $table->enum('direction', ['outbound', 'inbound'])->nullable();
             $table->string('status')->nullable();
-
             $table->unsignedInteger('duration')->nullable();
-
             $table->unsignedInteger('conversation_duration')->nullable();
-
             $table->string('disconnected_by')->nullable();
-
             $table->string('recording_url')->nullable();
 
-            // Employee disposition
             $table->string('disposition')->nullable();
-
             $table->string('disposition_reason')->nullable();
-
+            $table->string('query_status')->nullable();
+            $table->string('leg', 10)->default('primary')->index();
             $table->timestamp('disposition_at')->nullable();
 
-            // Call timing
             $table->timestamp('started_at')->nullable();
-
+            $table->timestamp('answered_at')->nullable();
             $table->timestamp('ended_at')->nullable();
 
             $table->timestamps();

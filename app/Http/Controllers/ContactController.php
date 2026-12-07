@@ -61,7 +61,7 @@ class ContactController extends Controller
     {
         $contact = $this->visibleOrFail($request, $contact);
 
-        return response()->json($this->contacts->calls($contact));
+        return response()->json($this->contacts->calls($contact, $request->user()));
     }
 
     /** GET /api/contacts/lookup?phone=... : used to prefill the dialer */

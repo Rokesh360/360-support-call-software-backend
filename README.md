@@ -93,6 +93,8 @@ Exotel callbacks are mapped to the software call fields as follows:
 - `EndTime`/`EndTimeUTC` -> `ended_at`
 - `CustomField` -> local call ID lookup; the complete callback is retained in `raw_payload`
 
+Each Exotel SID maps to one parent call record. Distinct status events are retained in `call_logs`; retrying the same SID, event type, and status updates the existing log entry instead of creating duplicates.
+
 The admin API issues a 12-hour bearer token from `POST /api/login` with an admin user's email and password. Send it as `Authorization: Bearer <token>` for protected endpoints. `POST /api/logout` revokes the token.
 
 Admins can create employee accounts with `POST /api/employees`, providing `name`, `email`, `phone`, and `password`. Creation also posts the employee to Exotel's `POST /v2/accounts/{SID}/users` endpoint with the `user` role. It uses the configured Exotel API key/token with Basic Auth. The response includes the Exotel sync timestamp; if Exotel provisioning fails, the local employee is retained and `POST /api/employees/{id}/exotel-sync` retries it. Employees can be listed with `GET /api/employees`.
@@ -112,8 +114,8 @@ The Exotel `status` field tracks telephony state (for example `queued`, `in-prog
 
 Protected endpoints:
 
-- `GET /api/calls` — imports all calls returned by Exotel's cursor-paginated call-list API, then returns paginated records; supports `status` (including `in-progress`), `direction` (`inbound` or `outbound`), and `search` filters. The `exotel` response field reports Exotel's total and the number fetched/synced. Exotel API failures return HTTP 502 rather than an empty success response.
-- `GET /api/calls/failed` — imports Exotel calls, then returns failed, busy, no-answer, and canceled records with the same `exotel` counts.
+- `GET /api/calls` — imports all calls returned by Exotel's cursor-paginated call-list API, then returns paginated records; supports `status` (including `in-progress`), `direction` (`inbound` or `outbound`), and `search` filters. Each call includes its `agent` employee (resolved by ID or normalized agent phone), `agent_name`, and matched `contact` (plus the legacy `customer_name` field). The `exotel` response field reports Exotel's total, fetched/synced counts, and sync status. If Exotel is unavailable, the endpoint still returns locally stored calls and reports the failure in `exotel.error`.
+- `GET /api/calls/failed` — imports Exotel calls, then returns failed, busy, no-answer, and canceled records with the same `exotel` sync status.
 - `POST /api/calls` — start an Exotel click-to-call.
 - `GET /api/calls/{id}` and `GET /api/calls/{id}/recording` — record and recording URL access.
 - `PATCH /api/calls/{id}` and `POST /api/calls/{id}/sync` — update notes/disposition/query status or refresh call status.
