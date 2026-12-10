@@ -26,8 +26,11 @@ class CallLog extends Model
         'disposition',
         'disposition_reason',
         'disposition_at',
+        'query_status',
         'started_at',
         'ended_at',
+        'answered_at',
+        'leg',
     ];
 
     protected $appends = ['display_status', 'outcome_message', 'outcome_tone', 'display_duration'];
@@ -74,7 +77,7 @@ class CallLog extends Model
 
         return $this->conversation_duration ?? $this->duration;
     }
-    
+
     protected function casts(): array
     {
         return [

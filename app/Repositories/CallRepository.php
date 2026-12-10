@@ -432,15 +432,7 @@ class CallRepository
 
             // Update the existing latest log instead of creating a new row
             if (!empty($logData)) {
-
-                $latestLog = $call->logs()
-                    ->latest('id')
-                    ->lockForUpdate()
-                    ->first();
-
-                if ($latestLog) {
-                    $latestLog->update($logData);
-                }
+                $this->primaryLog($call, true)?->update($logData);
             }
 
             return $this->withAgentAlias($call->fresh([
@@ -454,23 +446,27 @@ class CallRepository
     public function updateDisposition(Call $call, array $data): Call
     {
         return DB::transaction(function () use ($call, $data) {
-            $latest = $call->latestLog;
+            $log = $this->primaryLog($call, true)
+                ?? throw (new \Illuminate\Database\Eloquent\ModelNotFoundException)->setModel(CallLog::class);
 
-            $call->logs()->create([
-                'event_type' => 'disposition_updated',
-                'source' => 'employee',
-                'old_status' => $latest?->status,
-                'new_status' => $latest?->status,
-                'status' => $latest?->status,
-                'direction' => $latest?->direction,
-                'disposition' => $data['disposition'] ?? null,
-                'disposition_reason' => $data['disposition_reason'] ?? null,
-                'disposition_at' => now(),
-                'description' => $data['description'] ?? null,
-                'payload' => $data,
-            ]);
+            $update = [
+                'disposition'        => $data['disposition'] ?? $log->disposition,
+                'disposition_reason' => array_key_exists('disposition_reason', $data)
+                    ? $data['disposition_reason'] : $log->disposition_reason,
+                'disposition_at'     => now(),
+            ];
 
-            return $this->withAgentAlias($call->fresh(['user', 'latestLog']));
+            if (array_key_exists('description', $data)) {
+                $update['description'] = $data['description'];
+            }
+
+            $log->update($update);   // status, recording, durations, payload untouched
+
+            return $this->withAgentAlias($call->fresh([
+                'user',
+                'latestLog',
+                'logs' => fn($q) => $q->orderBy('id'),
+            ]));
         });
     }
 
@@ -587,70 +583,54 @@ class CallRepository
             }
 
             $eventType = $payload['EventType'] ?? 'call_status';
-            $eventKey = $callSid
-                ? hash('sha256', json_encode([$callSid, $eventType, $status], JSON_THROW_ON_ERROR))
-                : null;
+            $leg       = $isAgentLeg ? 'agent' : 'primary';
 
             $startedAt  = $this->time($payload, ['StartTime', 'StartTimeUTC', 'DateCreated']) ?? $latest?->started_at;
             $endedAt    = $this->time($payload, ['EndTime', 'EndTimeUTC']) ?? $latest?->ended_at;
             $convo      = $this->conversationDuration($payload) ?? $latest?->conversation_duration;
             $answeredAt = $this->answeredAt($payload, $status, $latest?->answered_at, $startedAt, $endedAt, $convo);
 
+            // One row per (call, SID). Fall back to the SID-less row created by createOutgoing().
+            $row = $callSid ? $call->logs()->where('call_sid', $callSid)->latest('id')->first() : null;
+            $row ??= $callSid && ! $isAgentLeg
+                ? $call->logs()->where('leg', 'primary')->whereNull('call_sid')->latest('id')->first()
+                : null;
+            $row ??= ! $callSid ? $this->primaryLog($call, true) : null;
+
+            // Ignore late/out-of-order webhooks that would move the status backwards.
+            $rank = ['queued' => 0, 'ringing' => 1, 'in-progress' => 2, 'completed' => 3, 'busy' => 3, 'no-answer' => 3, 'failed' => 3, 'canceled' => 3];
+            if (
+                $row && $status && isset($rank[$status], $rank[$row->status])
+                && $rank[$status] < $rank[$row->status]
+            ) {
+                $status = $row->status;
+            }
+
             $logData = [
-                'event_type' => $eventType,
-                'new_status' => $status,
-                'status' => $status,
-                'source' => 'exotel',
-                'direction' => $direction,
-                'duration' => $duration ?? $latest?->duration,
+                'event_type'            => $eventType,
+                'old_status'            => $row && $row->status !== $status ? $row->status : $row?->old_status,
+                'new_status'            => $status,
+                'status'                => $status,
+                'source'                => 'exotel',
+                'direction'             => $direction,
+                'duration'              => $duration ?? $latest?->duration,
                 'conversation_duration' => $convo,
-                'disconnected_by' => data_get($payload, 'Details.DisconnectedBy')
+                'disconnected_by'       => data_get($payload, 'Details.DisconnectedBy')
                     ?? ($payload['DisconnectedBy'] ?? $latest?->disconnected_by),
-                'recording_url' => $this->recordingUrl($payload)
-                    ?? $latest?->recording_url,
-                'answered_at' => $answeredAt,
-                'leg' => $isAgentLeg ? 'agent' : 'primary',
-                'started_at'  => $startedAt,
-                'ended_at'    => $endedAt,
-                'payload' => $payload,
-                'description' => 'Call status updated from Exotel.',
+                'recording_url'         => $this->recordingUrl($payload) ?? $latest?->recording_url,
+                'answered_at'           => $answeredAt,
+                'leg'                   => $leg,
+                'started_at'            => $startedAt,
+                'ended_at'              => $endedAt,
+                'payload'               => $payload,
+                'call_sid'              => $callSid ?? $row?->call_sid,
+                'event_key'             => $callSid ? hash('sha256', $callSid . '|' . $leg) : $row?->event_key,
             ];
 
-            if ($callSid) {
-                /*
-                 * The same SID, event type, and status is a retry;
-                 * a different status or event remains a history entry.
-                 */
-                $existingLog = $call->logs()
-                    ->where('event_key', $eventKey)
-                    ->first();
-
-                $existingLog ??= $call->logs()
-                    ->where('call_sid', $callSid)
-                    ->where('event_type', $eventType)
-                    ->where('status', $status)
-                    ->latest('id')
-                    ->first();
-
-                if ($existingLog) {
-                    $existingLog->update(array_merge($logData, [
-                        'event_key' => $eventKey,
-                    ]));
-                } else {
-                    $call->logs()->firstOrCreate(
-                        ['event_key' => $eventKey],
-                        array_merge($logData, [
-                            'call_sid' => $callSid,
-                            'old_status' => $latest?->status,
-                        ])
-                    );
-                }
+            if ($row) {
+                $row->update($logData);          // description, disposition, notes are preserved
             } else {
-                // No SID: do not attempt to match an unrelated call log.
-                $call->logs()->create(array_merge($logData, [
-                    'call_sid' => null,
-                    'old_status' => $latest?->status,
-                ]));
+                $call->logs()->create($logData + ['description' => 'Call created from Exotel.']);
             }
 
             if (! $isAgentLeg && $direction === 'outbound') {
@@ -1048,5 +1028,12 @@ class CallRepository
             CallLog::where('call_id', $orphan->id)->update(['call_id' => $parent->id, 'leg' => 'agent']);
             $orphan->delete();
         }
+    }
+
+    private function primaryLog(Call $call, bool $lock = false): ?CallLog
+    {
+        $q = $call->logs()->where('leg', 'primary')->latest('id');
+        if ($lock) $q->lockForUpdate();
+        return $q->first();
     }
 }
