@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Helpers\Helpers;
 use App\Http\Requests\ExotelStatusWebhookRequest;
 use App\Http\Requests\ListCallsRequest;
 use App\Http\Requests\StoreCallRequest;
@@ -11,11 +12,8 @@ use App\Models\Call;
 use App\Repositories\CallRepository;
 use App\Services\ExotelService;
 use Carbon\Carbon;
-use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -30,9 +28,9 @@ class CallController extends Controller
     /** GET /api/calls */
     public function index(ListCallsRequest $request)
     {
-        $exotel = $this->refreshExotelCalls();
+        $exotel = Helpers::refreshExotelCalls($this->exotel, $this->calls);
 
-        return $this->paginatedResponse(
+        return Helpers::paginatedResponse(
             $this->calls->paginate($request->validated()),
             $exotel
         );
@@ -41,9 +39,9 @@ class CallController extends Controller
     /** GET /api/calls/failed */
     public function failed()
     {
-        $exotel = $this->refreshExotelCalls();
+        $exotel = Helpers::refreshExotelCalls($this->exotel, $this->calls);
 
-        return $this->paginatedResponse(
+        return Helpers::paginatedResponse(
             $this->calls->paginateFailed(),
             $exotel
         );
@@ -144,7 +142,7 @@ class CallController extends Controller
         $call->load([
             'user',
             'latestLog',
-            'logs' => fn($query) => $query->orderBy('id'),
+            'logs' => fn ($query) => $query->orderBy('id'),
         ]);
 
         $this->calls->attachContactNamesTo($call);
@@ -181,10 +179,10 @@ class CallController extends Controller
     {
         $user = $request->user();
 
-        $base = fn() => Call::query()
+        $base = fn () => Call::query()
             ->where('user_id', $user->id);
 
-        $pending = fn() => $base()->whereHas(
+        $pending = fn () => $base()->whereHas(
             'latestLog',
             function (Builder $query) {
                 $query->where('status', 'completed')
@@ -208,7 +206,7 @@ class CallController extends Controller
             ->map->count()
             ->sortKeysDesc()
             ->take(60)
-            ->map(fn($count, $date) => [
+            ->map(fn ($count, $date) => [
                 'date' => $date,
                 'count' => $count,
             ])
@@ -247,7 +245,7 @@ class CallController extends Controller
                 ->whereHas('latestLog', function (Builder $query) {
                     $query->whereIn(
                         'status',
-                        \App\Repositories\CallRepository::UNSUCCESSFUL
+                        CallRepository::UNSUCCESSFUL
                     );
                 })
                 ->count(),
@@ -365,123 +363,6 @@ class CallController extends Controller
 
         return response()->json(
             $this->calls->stats()
-        );
-    }
-
-    private function refreshExotelCalls(): array
-    {
-        if (! Cache::add(
-            'exotel:calls-synced',
-            true,
-            now()->addSeconds(10)
-        )) {
-            return [
-                'reported_total' => null,
-                'fetched' => 0,
-                'synced' => 0,
-                'sync_status' => 'skipped',
-                'error' => null,
-                'skipped' => true,
-            ];
-        }
-
-        try {
-            $callList = $this->exotel->getCallList();
-
-            $synced = $this->calls->syncFromExotel(
-                $callList['calls'] ?? []
-            );
-
-            $this->enrichDetails();
-
-            return [
-                'reported_total' => $callList['metadata']['Total'] ?? null,
-                'fetched' => count($callList['calls'] ?? []),
-                'synced' => $synced,
-                'sync_status' => 'completed',
-                'error' => null,
-            ];
-        } catch (Throwable $e) {
-            Cache::forget('exotel:calls-synced');
-
-            Log::error('Could not fetch calls from Exotel', [
-                'error' => $e->getMessage(),
-            ]);
-
-            return [
-                'reported_total' => null,
-                'fetched' => 0,
-                'synced' => 0,
-                'sync_status' => 'failed',
-                'error' => $this->exotelFailureMessage($e),
-            ];
-        }
-    }
-
-    private function exotelFailureMessage(Throwable $exception): string
-    {
-        if ($exception instanceof \Illuminate\Http\Client\ConnectionException) {
-            return 'Could not connect to Exotel. Check the network and Exotel API endpoint.';
-        }
-
-        if (preg_match('/HTTP (\d{3})/', $exception->getMessage(), $matches) === 1) {
-            $status = (int) $matches[1];
-
-            return match ($status) {
-                401, 403 => "Exotel rejected the request (HTTP {$status}). Check the API key, token, and account SID.",
-                404 => 'Exotel API endpoint was not found (HTTP 404). Check the account SID and subdomain.',
-                default => "Exotel request failed with HTTP {$status}.",
-            };
-        }
-
-        if (str_starts_with($exception->getMessage(), 'Exotel configuration is missing ')) {
-            return $exception->getMessage();
-        }
-
-        return 'Exotel sync failed unexpectedly. Check the backend log for details.';
-    }
-
-    private function enrichDetails(): void
-    {
-        Call::query()
-            ->whereHas('latestLog', function (Builder $query) {
-                $query->where('status', 'completed')
-                    ->whereNotNull('call_sid')
-                    ->whereNull('conversation_duration');
-            })
-            ->with('latestLog')
-            ->latest('id')
-            ->limit(8)
-            ->get()
-            ->each(function (Call $call) {
-                try {
-                    $callSid = $call->latestLog?->call_sid;
-
-                    if (! $callSid) {
-                        return;
-                    }
-
-                    $this->calls->updateFromExotel(
-                        $call,
-                        $this->exotel->getCallDetails($callSid)
-                    );
-                } catch (Throwable $e) {
-                    Log::warning('Call details fetch failed', [
-                        'call' => $call->id,
-                        'error' => $e->getMessage(),
-                    ]);
-                }
-            });
-    }
-
-    private function paginatedResponse(
-        LengthAwarePaginator $paginator,
-        array $exotel
-    ): JsonResponse {
-        return response()->json(
-            $paginator->toArray() + [
-                'exotel' => $exotel,
-            ]
         );
     }
 }

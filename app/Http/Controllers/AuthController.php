@@ -26,7 +26,8 @@ class AuthController extends Controller
             'token' => $issuedToken['plain_text_token'],
             'token_type' => 'Bearer',
             'expires_at' => $issuedToken['token']->expires_at,
-            'user' => $user->only(['id', 'name', 'email']),
+            'user' => $user->only(['id', 'name', 'email', 'phone']),
+            'exotel_caller_id' => config('exotel.caller_id'),
         ]);
     }
 
@@ -39,6 +40,9 @@ class AuthController extends Controller
 
     public function me(Request $request)
     {
-        return response()->json($request->user()->only(['id', 'name', 'email']));
+        return response()->json([
+            ...$request->user()->only(['id', 'name', 'email', 'phone']),
+            'exotel_caller_id' => config('exotel.caller_id'),
+        ]);
     }
 }

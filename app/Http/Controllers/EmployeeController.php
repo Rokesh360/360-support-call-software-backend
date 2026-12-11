@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Helpers\Helpers;
 use App\Http\Requests\LoginRequest;
 use App\Http\Requests\StoreEmployeeRequest;
 use App\Models\User;
@@ -33,7 +34,7 @@ class EmployeeController extends Controller
         $employee = User::create($request->validated());
 
         try {
-            $this->syncWithExotel($employee);
+            Helpers::syncEmployeeWithExotel($this->exotel, $employee);
         } catch (RuntimeException $exception) {
             Log::error('Could not create employee as an Exotel co-worker', [
                 'employee_id' => $employee->id,
@@ -67,7 +68,7 @@ class EmployeeController extends Controller
         }
 
         try {
-            $this->syncWithExotel($employee);
+            Helpers::syncEmployeeWithExotel($this->exotel, $employee);
         } catch (RuntimeException $exception) {
             Log::error('Could not sync employee as an Exotel co-worker', [
                 'employee_id' => $employee->id,
@@ -104,20 +105,5 @@ class EmployeeController extends Controller
             'expires_at' => $issuedToken['token']->expires_at,
             'user' => $employee->only(['id', 'name', 'email', 'phone']),
         ]);
-    }
-
-    // private function syncWithExotel(User $employee): void
-    // {
-    //     $this->exotel->createCoworker($employee);
-    //     $employee->forceFill(['exotel_synced_at' => now()])->save();
-    // }
-
-    private function syncWithExotel(User $employee): void
-    {
-        $this->exotel->createCoworker($employee);
-
-        if (config('exotel.sync_coworkers')) {
-            $employee->forceFill(['exotel_synced_at' => now()])->save();
-        }
     }
 }

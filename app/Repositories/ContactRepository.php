@@ -2,6 +2,7 @@
 
 namespace App\Repositories;
 
+use App\Helpers\Helpers;
 use App\Models\Contact;
 use App\Models\User;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
@@ -39,7 +40,7 @@ class ContactRepository
 
     public function create(User $user, array $data): Contact
     {
-        $payload = $this->payload($data);
+        $payload = Helpers::contactPayload($data);
 
         // employees own what they create; only admins can assign to someone else
         $payload['created_by'] = $user->id;
@@ -52,7 +53,7 @@ class ContactRepository
 
     public function update(User $user, Contact $contact, array $data): Contact
     {
-        $payload = $this->payload($data);
+        $payload = Helpers::contactPayload($data);
 
         if ($user->is_admin && array_key_exists('assigned_to', $data)) {
             $payload['assigned_to'] = $data['assigned_to'];
@@ -83,7 +84,7 @@ class ContactRepository
         $page = $contact->callsQuery()
             ->with([
                 'latestLog',
-                'logs' => fn($q) => $q->orderBy('id'),
+                'logs' => fn ($q) => $q->orderBy('id'),
             ])
             ->orderByDesc('id')
             ->paginate($perPage);
@@ -91,17 +92,5 @@ class ContactRepository
         $this->calls->attachHistoryDetails($page->getCollection(), $viewer);
 
         return $page;
-    }
-
-    /** Whitelist of fields a contact request can write. */
-    private function payload(array $data): array
-    {
-        return array_intersect_key($data, array_flip([
-            'name',
-            'phone',
-            'email',
-            'company',
-            'notes',
-        ]));
     }
 }

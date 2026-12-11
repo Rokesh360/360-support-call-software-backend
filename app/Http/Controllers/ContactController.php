@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Helpers\Helpers;
 use App\Http\Requests\ListContactsRequest;
 use App\Http\Requests\StoreContactRequest;
 use App\Http\Requests\UpdateContactRequest;
@@ -33,13 +34,13 @@ class ContactController extends Controller
     /** GET /api/contacts/{contact} */
     public function show(Request $request, Contact $contact): JsonResponse
     {
-        return response()->json($this->visibleOrFail($request, $contact));
+        return response()->json(Helpers::visibleContactOrFail($request, $this->contacts, $contact));
     }
 
     /** PATCH /api/contacts/{contact} */
     public function update(UpdateContactRequest $request, Contact $contact): JsonResponse
     {
-        $contact = $this->visibleOrFail($request, $contact);
+        $contact = Helpers::visibleContactOrFail($request, $this->contacts, $contact);
 
         return response()->json(
             $this->contacts->update($request->user(), $contact, $request->validated())
@@ -59,7 +60,7 @@ class ContactController extends Controller
     /** GET /api/contacts/{contact}/calls */
     public function calls(Request $request, Contact $contact): JsonResponse
     {
-        $contact = $this->visibleOrFail($request, $contact);
+        $contact = Helpers::visibleContactOrFail($request, $this->contacts, $contact);
 
         return response()->json($this->contacts->calls($contact, $request->user()));
     }
@@ -73,14 +74,5 @@ class ContactController extends Controller
         $visible = $contact ? $this->contacts->findVisible($request->user(), $contact) : null;
 
         return response()->json(['contact' => $visible]);
-    }
-
-    private function visibleOrFail(Request $request, Contact $contact): Contact
-    {
-        $found = $this->contacts->findVisible($request->user(), $contact);
-
-        abort_unless($found, 404);
-
-        return $found;
     }
 }
