@@ -46,6 +46,7 @@ Route::middleware('admin.token')->group(function () {
 Route::middleware('employee.token')->group(function () {
     Route::post('/employee/logout', [AuthController::class, 'logout']);
     Route::get('/employee/me', [AuthController::class, 'me']);
+    Route::get('/employee/escalation-options', [EmployeeController::class, 'escalationOptions']);
 
     Route::get('/employee/calls', [CallController::class, 'employeeIndex']);
     Route::get('/employee/calls/failed', [CallController::class, 'employeeFailed']);

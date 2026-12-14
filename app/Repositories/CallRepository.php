@@ -64,6 +64,7 @@ class CallRepository
         $found = Call::query()
             ->with([
                 'latestLog',
+                'latestLog.escalatedTo:id,name,email,phone',
                 'logs' => fn($query) => $query->orderBy('id'),
             ])
             ->whereKey($call->getKey())
@@ -91,6 +92,7 @@ class CallRepository
             'user:id,name,email,phone,is_admin',
             'contact:id,name,phone,email,company,assigned_to,created_by',
             'latestLog',
+            'latestLog.escalatedTo:id,name,email,phone',
             'logs',
         ]);
 
@@ -326,6 +328,16 @@ class CallRepository
                 $logData['disposition_reason'] = $data['disposition_reason'];
             }
 
+            if (
+                array_key_exists('disposition', $data) &&
+                $data['disposition'] !== 'escalated'
+            ) {
+                $logData['escalated_to_user_id'] = null;
+            } elseif (array_key_exists('escalated_to_user_id', $data)) {
+                $logData['escalated_to_user_id'] =
+                    $data['escalated_to_user_id'];
+            }
+
             // notes maps to the existing description column
             if (array_key_exists('notes', $data)) {
                 $logData['description'] = $data['notes'];
@@ -343,6 +355,7 @@ class CallRepository
             return Helpers::withAgentAlias($call->fresh([
                 'user',
                 'latestLog',
+                'latestLog.escalatedTo:id,name,email,phone',
                 'logs' => fn($query) => $query->orderBy('id'),
             ]));
         });
@@ -361,8 +374,16 @@ class CallRepository
                 'disposition_at' => now(),
             ];
 
+            if (($update['disposition'] === 'escalated') && array_key_exists('escalated_to_user_id', $data)) {
+                $update['escalated_to_user_id'] = $data['escalated_to_user_id'];
+            } elseif ($update['disposition'] !== 'escalated') {
+                $update['escalated_to_user_id'] = null;
+            }
+
             if (array_key_exists('description', $data)) {
                 $update['description'] = $data['description'];
+            } elseif (array_key_exists('notes', $data)) {
+                $update['description'] = $data['notes'];
             }
 
             $log->update($update);   // status, recording, durations, payload untouched
@@ -370,6 +391,7 @@ class CallRepository
             return Helpers::withAgentAlias($call->fresh([
                 'user',
                 'latestLog',
+                'latestLog.escalatedTo:id,name,email,phone',
                 'logs' => fn($q) => $q->orderBy('id'),
             ]));
         });
@@ -505,12 +527,17 @@ class CallRepository
             $convo = Helpers::conversationDuration($payload) ?? $latest?->conversation_duration;
             $answeredAt = Helpers::answeredAt($payload, $status, $latest?->answered_at, $startedAt, $endedAt, $convo);
 
-            // One row per (call, SID). Fall back to the SID-less row created by createOutgoing().
-            $row = $callSid ? $call->logs()->where('call_sid', $callSid)->latest('id')->first() : null;
-            $row ??= $callSid && ! $isAgentLeg
-                ? $call->logs()->where('leg', 'primary')->whereNull('call_sid')->latest('id')->first()
-                : null;
-            $row ??= ! $callSid ? Helpers::primaryLog($call, true) : null;
+            // Keep status, disposition and escalation updates on the call's existing primary row.
+            // Exotel refreshes must not create an extra log row for the same conversation.
+            $primaryRow = Helpers::primaryLog($call, true);
+            $row = $isAgentLeg
+                ? ($callSid
+                    ? $call->logs()->where('call_sid', $callSid)->where('leg', 'agent')->latest('id')->first()
+                    : null)
+                : ($primaryRow
+                    ?? ($callSid
+                        ? $call->logs()->where('call_sid', $callSid)->where('leg', 'primary')->latest('id')->first()
+                        : null));
 
             // Ignore late/out-of-order webhooks that would move the status backwards.
             $rank = ['queued' => 0, 'ringing' => 1, 'in-progress' => 2, 'completed' => 3, 'busy' => 3, 'no-answer' => 3, 'failed' => 3, 'canceled' => 3];
@@ -544,7 +571,7 @@ class CallRepository
 
             if ($row) {
                 $row->update($logData);          // description, disposition, notes are preserved
-            } else {
+            } elseif (! $call->logs()->exists()) {
                 $call->logs()->create($logData + ['description' => 'Call created from Exotel.']);
             }
 
@@ -552,7 +579,11 @@ class CallRepository
                 Helpers::absorbOrphanLegs($call, Helpers::legStart($payload) ?? $call->latestLog?->started_at);
             }
 
-            return Helpers::withAgentAlias($call->fresh(['user', 'latestLog']));
+            return Helpers::withAgentAlias($call->fresh([
+                'user',
+                'latestLog',
+                'latestLog.escalatedTo:id,name,email,phone',
+            ]));
         });
     }
 

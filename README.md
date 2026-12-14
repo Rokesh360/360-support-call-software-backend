@@ -120,6 +120,7 @@ Protected endpoints:
 - `GET /api/calls/{id}` and `GET /api/calls/{id}/recording` — record and recording URL access.
 - `PATCH /api/calls/{id}` and `POST /api/calls/{id}/sync` — update notes/disposition/query status or refresh call status.
 - `PATCH /api/employee/calls/{id}` — after the Exotel call completes, let the owning employee mark the client query completed and save notes/disposition.
+- `GET /api/employee/escalation-options` — list employees available for call escalation.
 - `GET /api/call-diversion` and `PUT /api/call-diversion` — view and set the inbound diversion destination.
 
 Configure Exotel to send status callbacks to `/api/webhooks/exotel/status` and use the same webhook secret. Outgoing calls subscribe to both answered and terminal events so active calls update to `in-progress`. Configure the same callback in the inbound Exotel call flow to receive inbound active-call updates. Incoming numbers should also be routed to the configured destination in that flow; the diversion endpoint stores and administers the destination but does not configure Exotel's flow.

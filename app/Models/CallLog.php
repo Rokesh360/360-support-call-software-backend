@@ -25,6 +25,7 @@ class CallLog extends Model
         'recording_url',
         'disposition',
         'disposition_reason',
+        'escalated_to_user_id',
         'disposition_at',
         'query_status',
         'started_at',
@@ -33,7 +34,12 @@ class CallLog extends Model
         'leg',
     ];
 
-    protected $appends = ['display_status', 'outcome_message', 'outcome_tone', 'display_duration'];
+    protected $appends = [
+        'display_status',
+        'outcome_message',
+        'outcome_tone',
+        'display_duration',
+    ];
     protected $hidden = ['event_key'];
 
     public function getDisplayStatusAttribute(): ?string
@@ -91,5 +97,10 @@ class CallLog extends Model
     public function call(): BelongsTo
     {
         return $this->belongsTo(Call::class, 'call_id');
+    }
+
+    public function escalatedTo(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'escalated_to_user_id');
     }
 }

@@ -15,6 +15,71 @@ class EmployeeApiTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_employee_can_escalate_call_to_another_employee(): void
+    {
+        $employee = User::factory()->create([
+            'email' => 'escalating-agent@example.com',
+            'phone' => '+919876543210',
+        ]);
+        $targetEmployee = User::factory()->create([
+            'email' => 'target-agent@example.com',
+            'phone' => '+919876543211',
+        ]);
+
+        $token = $this->postJson('/api/employee/login', [
+            'email' => 'escalating-agent@example.com',
+            'password' => 'password',
+        ])->assertOk()->json('token');
+
+        $repository = app(\App\Repositories\CallRepository::class);
+        $call = $repository->createOutgoing($employee->id, [
+            'agent_number' => '+919876543210',
+            'customer_number' => '+919876543212',
+        ]);
+        $call->latestLog()->update(['status' => 'completed']);
+
+        $this->withToken($token)
+            ->patchJson("/api/employee/calls/{$call->id}", [
+                'disposition' => 'escalated',
+                'disposition_reason' => 'Customer requires billing review.',
+                'escalated_to' => $targetEmployee->id,
+                'notes' => 'Escalated for follow-up.',
+            ])
+            ->assertOk()
+            ->assertJsonPath('latest_log.disposition', 'escalated')
+            ->assertJsonPath('latest_log.escalated_to_user_id', $targetEmployee->id)
+            ->assertJsonPath('latest_log.escalated_to.id', $targetEmployee->id);
+
+        $this->assertDatabaseHas('call_logs', [
+            'call_id' => $call->id,
+            'disposition' => 'escalated',
+            'escalated_to_user_id' => $targetEmployee->id,
+        ]);
+
+        $logCount = $call->logs()->count();
+        app(\App\Repositories\CallRepository::class)->updateFromExotel($call, [
+            'Sid' => 'employee-escalation-sync',
+            'Status' => 'completed',
+            'Direction' => 'outbound',
+            'From' => '+919876543210',
+            'To' => '+919876543212',
+            'EventType' => 'call_status',
+        ]);
+
+        $this->assertSame($logCount, $call->fresh()->logs()->count());
+        $this->assertDatabaseHas('call_logs', [
+            'call_id' => $call->id,
+            'disposition' => 'escalated',
+            'escalated_to_user_id' => $targetEmployee->id,
+        ]);
+
+        $this->withToken($token)
+            ->getJson('/api/employee/escalation-options')
+            ->assertOk()
+            ->assertJsonMissing(['id' => $employee->id])
+            ->assertJsonFragment(['id' => $targetEmployee->id]);
+    }
+
     public function test_admin_can_create_employee_and_employee_can_log_in(): void
     {
         config([

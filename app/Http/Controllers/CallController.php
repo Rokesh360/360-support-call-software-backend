@@ -142,6 +142,7 @@ class CallController extends Controller
         $call->load([
             'user',
             'latestLog',
+            'latestLog.escalatedTo:id,name,email,phone',
             'logs' => fn ($query) => $query->orderBy('id'),
         ]);
 

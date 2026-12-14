@@ -8,6 +8,7 @@ use App\Http\Requests\StoreEmployeeRequest;
 use App\Models\User;
 use App\Repositories\AdminAuthRepository;
 use App\Services\ExotelService;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
@@ -26,6 +27,17 @@ class EmployeeController extends Controller
                 ->where('is_admin', false)
                 ->orderBy('name')
                 ->get(['id', 'name', 'email', 'phone', 'exotel_synced_at', 'created_at']),
+        ]);
+    }
+
+    public function escalationOptions(Request $request)
+    {
+        return response()->json([
+            'data' => User::query()
+                ->where('is_admin', false)
+                ->where('id', '!=', $request->user()->id)
+                ->orderBy('name')
+                ->get(['id', 'name', 'email', 'phone']),
         ]);
     }
 
